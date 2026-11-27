@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=GravaStar — Mouse settings
+Name[pl]=GravaStar — Ustawienia myszy
+GenericName=Mouse settings
+GenericName[pl]=Ustawienia myszy
+Comment=DPI, performance, buttons, macros and lighting of GravaStar mice
+Comment[pl]=DPI, wydajność, przyciski, makra i podświetlenie myszy GravaStar
+Exec=@EXEC@
+Icon=gravastar-settings
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=GravaStar;mouse;mysz;DPI;macros;makra;
+StartupWMClass=gravastar-settings

@@ -1,0 +1,3506 @@
+#!/usr/bin/python3
+"""Read battery status from supported GravaStar/Compx mouse receivers.
+
+Detection is intentionally strict:
+- USB VID must match the official GravaStar configuration (3554).
+- USB PID must be in the receiver allow-list extracted from that configuration.
+- HID interface number must match InterfaceId=1.
+- Receiver must answer GetMouseCIDMID (0x10) with CID 0x12 and MID 1..5.
+- Battery report (0x04) must have a valid Compx checksum.
+
+Output (cache line, 25 fields): percentage charging_flag voltage_mV mid receiver_pid dpi_value dpi_index
+report_rate motion_sync angle_snapping ripple, 9 light fields, then lod debounce sensor_mode
+sleep_switch sleep_time. v1.12 adds button/shortcut/macro access (see PROTOCOL_NOTES.md).
+
+v2.0 front-end API (stable, versioned by API_VERSION): `--api` (protocol description as JSON),
+`--version`, `--json` (cache as named fields), and over the control socket `get api`,
+`get state`, `get buttons`, `set KEY VALUE`.
+
+v2.7.0 adds `--pictures [MID]`: the own pictures of the mouse the user put into
+~/.config/gravastar-battery/pictures/ (see the comment above `custom_pictures`).
+
+v2.6.0 adds status-bar output that works on any desktop: `--waybar` (JSON for a waybar custom
+module) and `--text` (one line), both read only the cache file and never touch USB.
+
+v2.3.4 polls the battery every 5 s while charging, retries quickly after a missing answer and
+records the receiver's readings in ~/.cache/gravastar-battery/battery-log.txt (`--battery-log`).
+
+v2.1 adds the interface language: `--language` prints it, `--set-language CODE` stores it in
+~/.config/gravastar-battery/ui.json; every message the daemon produces is translated.
+"""
+import json
+import os
+import select
+import sys
+import time
+import fcntl
+import tempfile
+import socket
+from pathlib import Path
+
+VERSION = "2.7.0"
+# Version of the local control protocol (socket + JSON). Clients such as the standalone
+# settings app, the Plasma widget or status-bar scripts compare it before using the
+# daemon: a bump means an incompatible change, additive changes keep the number.
+API_VERSION = 2
+
+# ---------------------------------------------------------------------------
+# Interface language (v2.1).
+#
+# All user-visible text in this file is written in English; `tr()` looks it up in the
+# TRANSLATIONS catalog at the bottom of the file for the selected language and falls back
+# to the English text. Module-level tables mark their labels with `N_()` (translated when
+# they are used). To add a language: add it to LANGUAGES and add a table to TRANSLATIONS
+# (a missing entry simply shows the English text).
+#
+# The language lives in ~/.config/gravastar-battery/ui.json ({"language": "pl"}). The widget
+# and the standalone settings app change it with `--set-language`; this long-running
+# daemon notices the change by itself because the file is stat'ed on every lookup.
+# ---------------------------------------------------------------------------
+LANGUAGES = (("en", "English"), ("pl", "Polski"))
+DEFAULT_LANGUAGE = "en"
+LANGUAGE_FILE = Path.home() / ".config" / "gravastar-battery" / "ui.json"
+_language_cache = {"stamp": None, "value": DEFAULT_LANGUAGE}
+
+
+def N_(message):
+    """Mark a string for translation without translating it now (module-level tables)."""
+    return message
+
+
+def read_language():
+    """Selected interface language code (always one of LANGUAGES, English by default)."""
+    try:
+        info = os.stat(LANGUAGE_FILE)
+    except OSError:
+        _language_cache.update(stamp=None, value=DEFAULT_LANGUAGE)
+        return DEFAULT_LANGUAGE
+    stamp = (info.st_mtime_ns, info.st_size)
+    if stamp != _language_cache["stamp"]:
+        value = DEFAULT_LANGUAGE
+        try:
+            with open(LANGUAGE_FILE, encoding="utf-8") as stream:
+                code = json.load(stream).get("language")
+            if code in dict(LANGUAGES):
+                value = code
+        except (OSError, ValueError, AttributeError):
+            pass
+        _language_cache.update(stamp=stamp, value=value)
+    return _language_cache["value"]
+
+
+def write_language(code):
+    """Store the interface language atomically; raises ValueError for an unknown code."""
+    if code not in dict(LANGUAGES):
+        raise ValueError(f"unknown language: {code}")
+    LANGUAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix="ui.", dir=str(LANGUAGE_FILE.parent), text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"language": code}, stream)
+            stream.write("\n")
+        os.replace(temporary, LANGUAGE_FILE)
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+    _language_cache.update(stamp=None)
+
+
+def tr(message, **fields):
+    """Translate English `message` (str.format placeholders) into the selected language."""
+    text = TRANSLATIONS.get(read_language(), {}).get(message, message)
+    if not fields:
+        return text
+    try:
+        return text.format(**fields)
+    except (KeyError, IndexError, ValueError):
+        return message.format(**fields)
+
+
+VID = "3554"
+# Receiver IDs listed in the official GravaStar Config.ini:
+# USB_PID, Wireless_PID, Wireless2_PID and Wireless8_PID.
+SUPPORTED_PIDS = {"f576", "f549", "f575", "f548", "f577", "f54b"}
+INTERFACE = "01"
+SUPPORTED_CID = 0x12
+SUPPORTED_MIDS = {0x01, 0x02, 0x03, 0x04, 0x05}
+
+# v2.5.1: every supported model uses the same read/write layer. The vendor FunctionSet, the
+# ProtocolDataUpdate records and Buttoninterface contain no model or sensor branches; the only
+# sensor-dependent part exposed here is the LOD scale. Config.ini [Drive1..5] names the sensor:
+# 3395 for MID 01/02 (M1, M2), 3950 for MID 03/04/05 (X PRO, X, X AIR).
+MOUSE_SENSORS = {0x01: "3395", 0x02: "3395", 0x03: "3950", 0x04: "3950", 0x05: "3950"}
+# SensorLOD::Insert7mm adds the "0.7mm" entry (raw value 3) only for the 3950.
+LOD_VALUES_BY_SENSOR = {"3395": (1, 2), "3950": (1, 2, 3)}
+
+BATTERY_REPORT = bytes([0x08, 0x04] + [0x00] * 14 + [0x49])
+IDENTIFY_REPORT = bytes([0x08, 0x10] + [0x00] * 14 + [0x3D])
+REPORT_SIZE = 17
+DPI_EVENT_ID = 0x0A
+BATTERY_POLL_SECONDS = 15.0
+# v2.3.4: the battery is asked about more often while it matters. With the charging flag set the
+# watcher polls every 5 s; after a missing answer it retries after 3 s (at most 5 times in a
+# row, then back to the normal period so that a sleeping mouse is not pestered).
+BATTERY_POLL_CHARGING_SECONDS = 5.0
+BATTERY_RETRY_SECONDS = 3.0
+BATTERY_RETRY_LIMIT = 5
+# Missing settings (mouse asleep at start-up) are re-read every 15 s four times, then every 60 s:
+# each attempt on a silent mouse blocks the watcher for about two seconds.
+SETTINGS_RETRY_SECONDS = 15.0
+SETTINGS_RETRY_SLOW_SECONDS = 60.0
+SETTINGS_RETRY_FAST_ATTEMPTS = 4
+# A DPI button press is answered at once (one read right after the 08 0A event). Presses that
+# come faster than the debounce, or whose answer was swallowed while another command waited,
+# are caught by two follow-up reads after the last event, and a slow read every 10 s repairs
+# anything that still slipped through (v2.5.2).
+EVENT_DEBOUNCE_SECONDS = 0.05
+DPI_RECHECK_SECONDS = 0.25
+DPI_RECHECKS = 2
+DPI_POLL_SECONDS = 10.0
+NETLINK_KOBJECT_UEVENT = 15
+UEVENT_GROUP = 1
+STATE_DIR = Path.home() / ".cache" / "gravastar-battery"
+STATE_FILE = STATE_DIR / "state.txt"
+LOCK_FILE = STATE_DIR / "reader.lock"
+CONTROL_SOCKET = STATE_DIR / "control.sock"
+# Short history of what the receiver reported (v2.3.4); printed by `gravastar-battery --battery-log`.
+BATTERY_LOG = STATE_DIR / "battery-log.txt"
+BATTERY_LOG_KEEP = 1500          # lines kept after trimming (about two hours while charging)
+BATTERY_LOG_MAX_BYTES = 160_000  # trim when the file grows beyond this
+BATTERY_LOG_HEARTBEAT = 60.0     # write a line at least this often (seconds)
+BATTERY_LOG_MV_STEP = 10         # ...or when the voltage moved by this many mV
+
+# v2.5.1: port of the vendor's battery optimizer (HIDUsb.dll, see PROTOCOL_NOTES.md). The percentage
+# the receiver reports is not shown as it is: a small state machine moves the shown value towards a
+# level derived from the voltage. Constants are the vendor's: the EXE calls
+# UsbServer_SetBatteryOptimizeParam(0, 10000, 300000) and loads BatteryParam from Config.ini.
+BATTERY_SHOWN_FILE = STATE_DIR / "battery-shown.json"   # last shown value, to survive a restart
+# 21 voltages in mV for 0 %, 5 %, ... 100 %. Config.ini: [Drive1] is MID 02, [Drive2] is MID 01.
+BATTERY_TABLE_M2 = (3050, 3420, 3480, 3540, 3600, 3660, 3720, 3760, 3800, 3840, 3880,
+                    3920, 3940, 3960, 3980, 4000, 4020, 4040, 4060, 4080, 4110)
+BATTERY_TABLE_DEFAULT = (3050, 3170, 3230, 3300, 3600, 3660, 3720, 3760, 3800, 3840, 3880,
+                         3920, 3940, 3960, 3980, 4000, 4020, 4040, 4060, 4080, 4110)
+BATTERY_TABLES = {0x01: BATTERY_TABLE_DEFAULT, 0x02: BATTERY_TABLE_M2, 0x03: BATTERY_TABLE_DEFAULT,
+                  0x04: BATTERY_TABLE_DEFAULT, 0x05: BATTERY_TABLE_DEFAULT}
+OPTIMIZER_STEP_SECONDS = 10.0       # normal tick: 10000 ms
+OPTIMIZER_SLOW_SECONDS = 300.0      # tick while charging close to full: 300000 ms
+OPTIMIZER_FULL_TICK_SECONDS = 0.1   # tick while the receiver reports 100 %
+OPTIMIZER_FULL_TICKS = 10           # ticks with a 100 % report before 100 % is shown
+OPTIMIZER_RESTORE_MIN_SECONDS = 60      # start-up: a value saved less than this ago is used as it is
+OPTIMIZER_RESTORE_MAX_SECONDS = 1800    # ...and one saved longer ago than this is ignored
+OPTIMIZER_RISE_PER_SECOND = 0.028       # start-up bounds on how far the level can have moved
+OPTIMIZER_FALL_PER_SECOND = 0.014
+
+# FlashDataMap byte offsets reconstructed from the vendor FunctionSet setters.
+# Writes are enabled for all five profiles (MID 01-05); see MOUSE_SENSORS.
+CONTROL_FIELDS = {
+    "report_rate": 0,
+    "dpi": 2,
+    "motion_sync": 7,
+    "angle_snapping": 9,
+    "ripple": 10,
+    # v1.12 performance page (FlashDataMap offsets; selectors in FLASH_SELECTORS).
+    "lod": 5,
+    "debounce": 6,
+    "sensor_mode": 0x0E,
+    "sleep_switch": 0x0C,
+    "sleep_time": 0x0D,
+}
+SETTING_READ_KEYS = (
+    "report_rate", "motion_sync", "angle_snapping", "ripple",
+    "lod", "debounce", "sensor_mode", "sleep_switch", "sleep_time",
+)
+LOD_VALUES = (1, 2, 3)   # every raw value that exists on some model; lod_values_for() narrows it down
+
+
+def lod_values_for(mid):
+    """Raw LOD values the given model accepts (1 mm / 2 mm, plus 0.7 mm on the 3950 models)."""
+    return LOD_VALUES_BY_SENSOR.get(MOUSE_SENSORS.get(mid), LOD_VALUES_BY_SENSOR["3395"])
+DEBOUNCE_MAX = 8
+SENSOR_MODE_LABELS = {0: N_("LP (low power)"), 1: N_("HP (high performance)")}
+SLEEP_TIME_VALUES = (3, 6, 30, 60, 90, 120, 150, 180, 210, 240)
+SLEEP_TIME_LABELS = ("30 s", "1 min", "5 min", "10 min", "15 min",
+                     "20 min", "25 min", "30 min", "35 min", "40 min")
+# Lighting fields recovered from FunctionSet in the vendor object files.
+# These are byte offsets inside Worker::m_Datamap (FlashDataMap).
+LIGHT_FIELDS = {
+    # These are FlashDataMap offsets in FunctionSet, not wire addresses.
+    "light_mode": 0x43,
+    "light_red": 0x44,
+    "light_green": 0x45,
+    "light_blue": 0x46,
+    "light_speed": 0x47,
+    "light_brightness": 0x48,
+    "light_enabled": 0x49,
+    "light_move_off_led": 0x0B,
+    "light_off_time": 0x08,
+}
+# ProtocolDataUpdate does not encode every FlashDataMap offset as 2*offset.
+# This table is recovered from the vendor DLL's unrolled update routine.
+FLASH_SELECTORS = {
+    0x00: 0x00, 0x01: 0x02, 0x02: 0x04, 0x03: 0x06,
+    0x04: 0x08, 0x05: 0x0A, 0x06: 0xA9, 0x07: 0xAB,
+    0x08: 0xAD, 0x09: 0xAF, 0x0A: 0xB1, 0x0B: 0xB3,
+    0x0C: 0xB5, 0x0D: 0xB7, 0x0E: 0xB9,
+    0x3F: 0x4C, 0x40: 0x4E, 0x41: 0x50, 0x42: 0x52,
+}
+LIGHT_BLOCK_ADDRESS = 0xA0
+LIGHT_ENABLED_ADDRESS = 0xA7
+LIGHT_TIMEOUT_ADDRESS = 0xAD
+LIGHT_MOVE_OFF_ADDRESS = 0xB3
+LIGHT_TIMEOUT_VALUES = (1, 3, 6, 30, 60, 90, 120, 150, 180, 210, 240)
+LIGHT_TIMEOUT_LABELS = (
+    "10 s", "30 s", "1 min", "5 min", "10 min", "15 min",
+    "20 min", "25 min", "30 min", "35 min", "40 min",
+)
+REPORT_RATE_RAW = {125: 0x08, 250: 0x04, 500: 0x02, 1000: 0x01, 2000: 0x10, 4000: 0x20}
+
+
+# DPIGrade tables from the vendor Config.ini. The byte read from memory
+# address 0x0004 is treated as a zero-based index into this list (validated
+# on the user's M1 Pro at minimum and maximum DPI).
+# This mapping is intentionally easy to validate by switching the mouse to
+# its minimum and maximum DPI in the vendor software and checking the output.
+DPI_GRADES = {
+    0x01: (800, 1200, 1600, 2400, 3200, 6400, 6000, 8000),
+    0x02: (800, 1200, 1600, 2400, 3200, 6400, 6000, 8000),
+    0x03: (800, 1200, 1600, 2400, 3200, 6400, 6000, 8000),
+    0x04: (800, 1200, 1600, 2400, 3200, 6400, 6000, 8000),
+    0x05: (800, 1200, 1600, 2400, 3200, 6400, 6000, 8000),
+}
+
+
+def checksum_ok(report):
+    """Validate the 0x4D additive checksum used by these Compx reports."""
+    if len(report) < REPORT_SIZE:
+        return False
+    expected = (0x4D - sum(report[1:16])) & 0xFF
+    return report[16] == expected
+
+
+def receiver_nodes():
+    """Yield (path, pid) for only allow-listed receivers on HID interface 1."""
+    for node in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
+        try:
+            real = (node / "device").resolve(strict=True)
+        except OSError:
+            continue
+
+        for parent in (real, *real.parents):
+            try:
+                iface = (parent / "bInterfaceNumber").read_text().strip().lower()
+            except OSError:
+                continue
+            if iface != INTERFACE:
+                continue
+
+            found_vid = False
+            found_pid = None
+            for ancestor in (parent, *parent.parents):
+                try:
+                    value = (ancestor / "idVendor").read_text().strip().lower()
+                    if value == VID:
+                        found_vid = True
+                except OSError:
+                    pass
+                try:
+                    value = (ancestor / "idProduct").read_text().strip().lower()
+                    if value in SUPPORTED_PIDS:
+                        found_pid = value
+                except OSError:
+                    pass
+
+            if found_vid and found_pid:
+                yield Path("/dev") / node.name, found_pid
+                break
+
+
+def flush_input(fd):
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0)
+        if not ready:
+            return
+        try:
+            os.read(fd, 64)
+        except BlockingIOError:
+            return
+        except OSError:
+            return
+
+
+def query_report(fd, command, report_id, timeout=0.8, attempts=2, flush=True):
+    """Send a command and wait for a matching, checksum-valid 17-byte report."""
+    for _ in range(attempts):
+        if flush:
+            flush_input(fd)
+        os.write(fd, command)
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select(
+                [fd], [], [], max(0, deadline - time.monotonic())
+            )
+            if not ready:
+                break
+            try:
+                response = os.read(fd, 64)
+            except BlockingIOError:
+                continue
+            if (len(response) >= REPORT_SIZE
+                    and response[0] == 0x08
+                    and response[1] == report_id
+                    and checksum_ok(response)):
+                return response
+    return None
+
+
+def identify_mouse(fd, fast=False):
+    """Return (cid, mid) only for a verified supported GravaStar mouse profile."""
+    response = query_report(
+        fd, IDENTIFY_REPORT, 0x10,
+        timeout=0.14 if fast else 0.65,
+        attempts=1 if fast else 2,
+    )
+    if response is None:
+        return None
+
+    data_length = response[5]
+    if data_length < 2:
+        return None
+
+    cid = response[6]
+    mid = response[7]
+    if cid != SUPPORTED_CID or mid not in SUPPORTED_MIDS:
+        return None
+    return cid, mid
+
+
+def read_current_dpi(fd, mid, fast=False, flush=True):
+    """Read active DPI grade index from Compx memory address 0x0004.
+
+    The read command/response was verified on the user's M1 Pro receiver:
+    request 08 08 00 00 04 01 ... 40 -> response data byte 02.
+    Vendor Config.ini lists DPIGrade values per MID. The returned byte is interpreted as a zero-based index; the user confirmed
+    that the minimum and maximum DPI values match the physical mouse.
+    """
+    command = bytearray([0x08, 0x08, 0x00, 0x00, 0x04, 0x01] + [0x00] * 10 + [0x00])
+    command[16] = (0x55 - sum(command[:16])) & 0xFF
+    response = query_report(
+        fd, bytes(command), 0x08,
+        timeout=0.14 if fast else 0.65,
+        attempts=1 if fast else 2,
+        flush=flush,
+    )
+    if response is None or response[5] < 1:
+        return None
+
+    index = response[6]
+    grades = DPI_GRADES.get(mid)
+    if grades is None or index >= len(grades):
+        return None
+    return index, grades[index]
+
+
+def flash_selector_for_field(field_index):
+    """Translate a FlashDataMap byte offset to the vendor wire selector."""
+    try:
+        field_index = int(field_index)
+    except (TypeError, ValueError):
+        raise ValueError(tr("Invalid FlashDataMap offset"))
+    if field_index not in FLASH_SELECTORS:
+        raise ValueError(tr("No confirmed selector for offset 0x{field_index:02X}", field_index=field_index))
+    return FLASH_SELECTORS[field_index]
+
+
+def read_flash_data(fd, address, length=1, fast=False, flush=True):
+    """Read raw flash bytes using the vendor ReadFalshData(address,length)."""
+    try:
+        address = int(address)
+        length = int(length)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= address <= 0xFFFF and 1 <= length <= 10):
+        return None
+
+    command = bytearray([
+        0x08, 0x08, 0x00,
+        (address >> 8) & 0xFF, address & 0xFF, length,
+    ] + [0x00] * 10 + [0x00])
+    command[16] = (0x55 - sum(command[:16])) & 0xFF
+    response = query_report(
+        fd, bytes(command), 0x08,
+        timeout=0.18 if fast else 0.65,
+        attempts=1 if fast else 2,
+        flush=flush,
+    )
+    if response is None or response[5] < length:
+        return None
+    data = bytes(response[6:6 + length])
+    return data if len(data) == length else None
+
+
+def read_setting_field(fd, field_index, fast=False, flush=True):
+    """Read a FlashDataMap byte via its actual ProtocolDataUpdate selector."""
+    try:
+        selector = flash_selector_for_field(field_index)
+    except ValueError:
+        return None
+    data = read_flash_data(fd, selector, 1, fast=fast, flush=flush)
+    return data[0] if data else None
+
+
+def make_write_selector_report(selector, value, mode=0x02):
+    """Build the vendor's one-byte Feature write for an explicit wire selector."""
+    selector = int(selector)
+    value = int(value)
+    if not 0 <= selector <= 0xFF or not 0 <= value <= 0xFF:
+        raise ValueError(tr("Invalid selector or setting value"))
+    report = bytearray([
+        0x08, 0x07, 0x00, 0x00, selector & 0xFF, mode & 0xFF,
+        value, (0x55 - value) & 0xFF,
+    ] + [0x00] * 9)
+    report[16] = (0x55 - sum(report[:16])) & 0xFF
+    return bytes(report)
+
+
+def make_write_setting_report(field_index, value, mode=0x02):
+    """Build a one-byte write after translating a FlashDataMap offset."""
+    selector = flash_selector_for_field(field_index)
+    return make_write_selector_report(selector, value, mode=mode)
+
+
+def make_light_block_report(values, mode=0x07):
+    """Build the vendor's single 7-byte light block write at address 0xA0.
+
+    The seven data bytes are mode, R, G, B, speed, brightness and the
+    0x55 additive complement of the six setting bytes. The normal USB EXE
+    path sets the mode byte to 0x07 (its DLL transport flag is zero).
+    """
+    keys = ("light_mode", "light_red", "light_green", "light_blue",
+            "light_speed", "light_brightness")
+    try:
+        payload = [int(values[key]) for key in keys]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(tr("Incomplete lighting block data")) from exc
+    if any(value < 0 or value > 0xFF for value in payload):
+        raise ValueError(tr("Lighting block values must be within 0–255"))
+    data_checksum = (0x55 - sum(payload)) & 0xFF
+    report = bytearray([0x08, 0x07, 0x00, 0x00,
+                        LIGHT_BLOCK_ADDRESS, mode & 0xFF]
+                       + payload + [data_checksum] + [0x00] * 3 + [0x00])
+    if len(report) != REPORT_SIZE:
+        raise AssertionError(tr("Invalid LED block report size"))
+    report[16] = (0x55 - sum(report[:16])) & 0xFF
+    return bytes(report)
+
+
+def read_light_block(fd, fast=False, flush=True):
+    """Read and validate the vendor's light block at 0xA0 (A0..A8)."""
+    raw = read_flash_data(fd, LIGHT_BLOCK_ADDRESS, 9, fast=fast, flush=flush)
+    if raw is None:
+        return None, tr("no response when reading block 0xA0")
+    core_checksum = (0x55 - sum(raw[0:6])) & 0xFF
+    if raw[6] != core_checksum:
+        return None, tr(
+            "LED block checksum mismatch (A6={a6:02X}, expected {core_checksum:02X})",
+            a6=raw[6],
+            core_checksum=core_checksum)
+    enabled_checksum = (0x55 - raw[7]) & 0xFF
+    if raw[8] != enabled_checksum:
+        return None, tr(
+            "LED flag checksum mismatch (A8={a8:02X}, expected "
+            "{enabled_checksum:02X})",
+            a8=raw[8],
+            enabled_checksum=enabled_checksum)
+    return {
+        "light_mode": raw[0],
+        "light_red": raw[1],
+        "light_green": raw[2],
+        "light_blue": raw[3],
+        "light_speed": raw[4],
+        "light_brightness": raw[5],
+        "light_enabled": raw[7],
+    }, None
+
+
+def write_light_block(fd, values):
+    """Write the complete light parameter block and verify its real flash data."""
+    report = make_light_block_report(values, mode=0x07)
+    print(f"HID Feature TX [light_block@A0]: {report.hex(' ')}", flush=True)
+    try:
+        send_feature_report(fd, report)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return False, tr("HIDIOCSFEATURE failed: {detail} (errno {errno})", detail=detail, errno=exc.errno)
+    time.sleep(0.25)
+    actual, error = read_light_block(fd, fast=False, flush=True)
+    if actual is None:
+        return False, tr("block sent, but the read-back failed validation: {error}", error=error)
+    for key in ("light_mode", "light_red", "light_green", "light_blue",
+                "light_speed", "light_brightness"):
+        expected = int(values[key])
+        if actual[key] != expected:
+            return False, tr(
+                "read {key}={actual}, expected {expected}",
+                key=key,
+                actual=actual[key],
+                expected=expected)
+    return True, tr("LED block confirmed by read-back and checksum")
+
+
+def write_light_enabled(fd, value):
+    """Write A7, then verify it together with the vendor A8 checksum."""
+    before, error = read_light_block(fd, fast=False, flush=True)
+    if before is None:
+        return False, tr("cannot read the LED block before writing: {error}", error=error)
+    if before["light_enabled"] == value:
+        return True, tr("flag A7 was already set and checksum A8 is valid")
+    report = make_write_selector_report(LIGHT_ENABLED_ADDRESS, value, mode=0x02)
+    print(f"HID Feature TX [light_enabled@A7]: {report.hex(' ')}", flush=True)
+    try:
+        send_feature_report(fd, report)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return False, tr("HIDIOCSFEATURE failed: {detail} (errno {errno})", detail=detail, errno=exc.errno)
+    time.sleep(0.25)
+    actual, error = read_light_block(fd, fast=False, flush=True)
+    if actual is None:
+        return False, tr("A7 flag sent, but the LED block failed validation: {error}", error=error)
+    if actual["light_enabled"] != value:
+        return False, tr(
+            "A7 read-back returned {actual}, expected {value}",
+            actual=actual['light_enabled'],
+            value=value)
+    return True, tr("flag A7 confirmed together with checksum A8")
+
+
+def write_light_single(fd, key, selector, value):
+    """Write one independent LED option and verify its actual flash address."""
+    before_data = read_flash_data(fd, selector, 1, fast=False, flush=True)
+    before = before_data[0] if before_data else None
+    if before == value:
+        return True, tr("the value was already set")
+    report = make_write_selector_report(selector, value, mode=0x02)
+    print(f"HID Feature TX [{key}@{selector:02X}]: {report.hex(' ')}", flush=True)
+    try:
+        send_feature_report(fd, report)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return False, tr("HIDIOCSFEATURE failed: {detail} (errno {errno})", detail=detail, errno=exc.errno)
+    time.sleep(0.25)
+    after_data = read_flash_data(fd, selector, 1, fast=False, flush=True)
+    actual = after_data[0] if after_data else None
+    if actual == value:
+        return True, tr("confirmed by reading the proper address")
+    if actual is None:
+        return False, tr("sent, but no response when reading the proper address")
+    return False, tr(
+        "read from address 0x{selector:02X} returned {actual}, expected {value}",
+        selector=selector,
+        actual=actual,
+        value=value)
+
+def hid_ioc(direction, type_char, number, size):
+    """Build Linux _IOC(direction, type, nr, size) request number."""
+    return ((direction & 0x3) << 30) | ((size & 0x3FFF) << 16) | (ord(type_char) << 8) | (number & 0xFF)
+
+
+def send_feature_report(fd, report):
+    """Send a HID Feature report using the Linux hidraw ioctl equivalent.
+
+    HIDIOCSFEATURE(len) is _IOC(_IOC_WRITE|_IOC_READ, 'H', 0x06, len).
+    The first byte of report is the HID report ID, as required by hidraw.
+    """
+    payload = bytearray(report)
+    if not payload:
+        raise ValueError(tr("Empty HID Feature report"))
+    request = hid_ioc(0x3, "H", 0x06, len(payload))
+    fcntl.ioctl(fd, request, payload, True)
+    return bytes(payload)
+
+
+def get_setting_values(fd, state, fast=True, keep_known=False):
+    """Refresh the small set of sensor settings exposed by this build.
+
+    keep_known=True (periodic retry) leaves a value that was read earlier in place when the
+    mouse does not answer this time, instead of blanking it.
+    """
+    for key in SETTING_READ_KEYS:
+        value = read_setting_field(fd, CONTROL_FIELDS[key], fast=fast, flush=True)
+        if value is None and keep_known and state.get(key, "-") != "-":
+            continue
+        state[key] = str(value) if value is not None else "-"
+
+
+def get_light_settings(fd, state, fast=True):
+    """Read the two vendor LED blocks and independent timeout/motion fields."""
+    light, light_error = read_light_block(fd, fast=fast, flush=True)
+    if light is None:
+        for key in ("light_mode", "light_red", "light_green", "light_blue",
+                    "light_speed", "light_brightness", "light_enabled"):
+            state[key] = "-"
+    else:
+        for key, value in light.items():
+            state[key] = str(value)
+        if light["light_enabled"] == 0:
+            state["light_mode"] = "0"
+
+    move = read_flash_data(fd, LIGHT_MOVE_OFF_ADDRESS, 1, fast=fast, flush=True)
+    timeout = read_flash_data(fd, LIGHT_TIMEOUT_ADDRESS, 1, fast=fast, flush=True)
+    state["light_move_off_led"] = str(move[0]) if move else "-"
+    state["light_off_time"] = str(timeout[0]) if timeout else "-"
+    if light is None:
+        print(f"Lighting read warning: {light_error}", flush=True)
+
+
+def refresh_light_state(fd, state):
+    """Refresh cache after failed write so the UI never displays unverified values."""
+    get_light_settings(fd, state, fast=True)
+    write_state(state)
+
+
+def _set_light_block_value(fd, state, changes, status_label):
+    current, error = read_light_block(fd, fast=False, flush=True)
+    if current is None:
+        refresh_light_state(fd, state)
+        return tr(
+            "ERR Cannot safely change {status_label}: {error}.",
+            status_label=status_label,
+            error=error)
+    expected = dict(current)
+    expected.update(changes)
+    if all(expected[key] == current[key] for key in changes):
+        for key, value in expected.items():
+            state[key] = str(value)
+        if expected["light_enabled"] == 0:
+            state["light_mode"] = "0"
+        write_state(state)
+        return tr(
+            "OK {status_label}: the value was already set (0xA0 read-back).",
+            status_label=status_label)
+    ok, detail = write_light_block(fd, expected)
+    if not ok:
+        refresh_light_state(fd, state)
+        return f"ERR {status_label}: {detail}."
+    # The verified raw data is exactly what the device returned, not merely the request.
+    for key in ("light_mode", "light_red", "light_green", "light_blue",
+                "light_speed", "light_brightness", "light_enabled"):
+        state[key] = str(expected[key])
+    if expected["light_enabled"] == 0:
+        state["light_mode"] = "0"
+    write_state(state)
+    return tr(
+        "OK {status_label}: confirmed by the 0xA0 block and checksum.",
+        status_label=status_label)
+
+
+def set_light_setting(fd, state, key, requested_value):
+    """Apply lighting using the exact grouped and single-byte writes from the EXE."""
+    if key == "light_rgb":
+        try:
+            parts = [int(part, 10) for part in requested_value.split(",")]
+        except (TypeError, ValueError):
+            return tr("ERR RGB colour must be in the format R,G,B, e.g. 255,40,0.")
+        if len(parts) != 3 or any(value < 0 or value > 255 for value in parts):
+            return tr("ERR Each RGB component must be within 0–255.")
+        return _set_light_block_value(fd, state, {
+            "light_red": parts[0], "light_green": parts[1], "light_blue": parts[2]
+        }, f"RGB {parts[0]},{parts[1]},{parts[2]}")
+
+    if key == "light_mode":
+        try:
+            mode = int(requested_value, 10)
+        except (TypeError, ValueError):
+            return tr("ERR Invalid lighting mode.")
+        if mode not in range(7):
+            return tr("ERR The lighting mode must have an index of 0–6.")
+        if mode == 0:
+            ok, detail = write_light_enabled(fd, 0)
+            if not ok:
+                refresh_light_state(fd, state)
+                return tr("ERR Turning the lighting off: {detail}.", detail=detail)
+            refresh_light_state(fd, state)
+            return tr("OK Lighting turned off — A7 flag confirmed by read-back.")
+
+        result = _set_light_block_value(
+            fd, state, {"light_mode": mode}, tr("lighting mode")
+        )
+        if result.startswith("ERR"):
+            return result
+        ok, detail = write_light_enabled(fd, 1)
+        if not ok:
+            refresh_light_state(fd, state)
+            return tr(
+                "ERR Mode {mode} was written, but the A7 flag was not confirmed: "
+                "{detail}.",
+                mode=mode,
+                detail=detail)
+        refresh_light_state(fd, state)
+        names = (tr("Off"), tr("Rainbow Moving"), tr("Single Color Breathing"),
+                 tr("Rainbow Fixed"), tr("Neon"), tr("Rainbow Flicker"), tr("Colorful Fixed"))
+        return tr(
+            "OK Lighting: {mode_name} — A0 block and A7 flag confirmed by read-back.",
+            mode_name=names[mode])
+
+    if key in ("light_brightness", "light_speed"):
+        try:
+            ui_value = int(requested_value, 10)
+        except (TypeError, ValueError):
+            return tr("ERR Brightness and speed must be 1–10.")
+        if ui_value not in range(1, 11):
+            return tr("ERR Brightness and speed must be 1–10.")
+        raw_value = ui_value - 1
+        label = tr("Brightness") if key == "light_brightness" else tr("Speed")
+        return _set_light_block_value(
+            fd, state, {key: raw_value}, f"{label}: {ui_value}/10"
+        )
+
+    if key in ("light_move_off_led", "light_off_time"):
+        try:
+            value = int(requested_value, 10)
+        except (TypeError, ValueError):
+            return tr("ERR Invalid lighting value.")
+        if key == "light_move_off_led":
+            if value not in (0, 1):
+                return tr("ERR Lights off when moving must be 0 or 1.")
+            selector = LIGHT_MOVE_OFF_ADDRESS
+            label = tr("Lights off when moving")
+        else:
+            if value not in LIGHT_TIMEOUT_VALUES:
+                return tr("ERR Unsupported light-off delay.")
+            selector = LIGHT_TIMEOUT_ADDRESS
+            label = tr("Light-off delay: {time}", time=LIGHT_TIMEOUT_LABELS[LIGHT_TIMEOUT_VALUES.index(value)])
+        ok, detail = write_light_single(fd, key, selector, value)
+        if not ok:
+            refresh_light_state(fd, state)
+            return f"ERR {label}: {detail}."
+        state[key] = str(value)
+        write_state(state)
+        return tr(
+            "OK {label} — confirmed by reading address 0x{selector:02X}.",
+            label=label,
+            selector=selector)
+
+    return tr("ERR Unsupported lighting setting.")
+
+# On/off settings and the name that goes in front of "On"/"Off" in the confirmation.
+TOGGLE_LABELS = {"motion_sync": N_("Motion Sync"), "angle_snapping": N_("Straight Line Correction"),
+                 "ripple": N_("Ripple Control"), "sleep_switch": N_("Peak Performance")}
+
+
+def parse_simple_setting(key, requested_value, mid=0x01):
+    """Validate a plain one-byte setting; return (raw_value, display).
+
+    mid selects the sensor-dependent limits (only the LOD scale differs between models).
+
+    Raises ValueError with a translated message for anything not whitelisted.
+    """
+    if key == "report_rate":
+        try:
+            hz = int(requested_value)
+        except (TypeError, ValueError):
+            raise ValueError(tr("Invalid report rate.")) from None
+        if hz not in REPORT_RATE_RAW:
+            raise ValueError(tr("Supported report rates: 125, 250, 500, 1000, 2000 and 4000 Hz."))
+        return REPORT_RATE_RAW[hz], f"{hz} Hz"
+
+    try:
+        value = int(requested_value)
+    except (TypeError, ValueError):
+        raise ValueError(tr("A numeric value was expected.")) from None
+
+    if key == "dpi":
+        # Config.ini lists the same six active grades for every profile (DPIMaxGrade=6).
+        if value not in range(6):
+            raise ValueError(tr("DPI index outside the range of the mouse profile."))
+        return value, f"{DPI_GRADES.get(mid, DPI_GRADES[0x01])[value]} DPI"
+    if key == "lod":
+        allowed = lod_values_for(mid)
+        if value not in allowed:
+            raise ValueError(tr("LOD must be one of: {values}.", values=", ".join(str(v) for v in allowed)))
+        return value, tr("LOD (value {value})", value=value)
+    if key == "debounce":
+        if not 0 <= value <= DEBOUNCE_MAX:
+            raise ValueError(tr("Debounce must be within 0–{debounce_max}.", debounce_max=DEBOUNCE_MAX))
+        return value, tr("Debounce {value}", value=value)
+    if key == "sensor_mode":
+        if value not in SENSOR_MODE_LABELS:
+            raise ValueError(tr("Sensor mode: 0 (LP) or 1 (HP)."))
+        return value, tr("Sensor mode {sensor}", sensor=tr(SENSOR_MODE_LABELS[value]))
+    if key == "sleep_time":
+        if value not in SLEEP_TIME_VALUES:
+            raise ValueError(tr("Unsupported Peak Performance time."))
+        return value, tr("Peak Performance time {time}", time=SLEEP_TIME_LABELS[SLEEP_TIME_VALUES.index(value)])
+    if value not in (0, 1):
+        raise ValueError(tr("A value of 0 or 1 was expected."))
+    state_text = tr("On") if value else tr("Off")
+    label = TOGGLE_LABELS.get(key)
+    if label is None:
+        return value, state_text
+    return value, tr("{setting}: {state}", setting=tr(label), state=state_text)
+
+
+def set_mouse_setting(fd, state, mid, key, requested_value):
+    """Write one whitelisted option and confirm it by reading it back."""
+    if mid not in SUPPORTED_MIDS:
+        return tr("ERR Saving is not available for this mouse profile (MID {mid}).", mid=f"{mid:02X}")
+    if key.startswith("light_"):
+        return set_light_setting(fd, state, key, requested_value)
+    if key.startswith("button_"):
+        return set_button_function(fd, state, key, requested_value)
+    if key.startswith("macro_"):
+        return set_macro_for_button(fd, state, key, requested_value)
+    if key == "buttons_defaults":
+        return restore_button_defaults(fd, state)
+    if key == "buttons_restore":
+        if requested_value not in ("original", "last"):
+            return tr("ERR Usage: buttons_restore original|last.")
+        return restore_buttons_from_backup(fd, state, requested_value)
+    if key not in CONTROL_FIELDS:
+        return tr("ERR Unsupported setting.")
+    try:
+        value, display = parse_simple_setting(key, requested_value, mid)
+    except ValueError as exc:
+        return f"ERR {exc}"
+
+    field_index = CONTROL_FIELDS[key]
+    before = read_setting_field(fd, field_index, fast=False, flush=True)
+    if before == value:
+        state[key] = str(value)
+        write_state(state)
+        return tr("OK {display} — the value was already set.", display=display)
+
+    report = make_write_setting_report(field_index, value, mode=0x02)
+    print(f"HID Feature TX [{key}]: {report.hex(' ')}", flush=True)
+    try:
+        send_feature_report(fd, report)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return tr(
+            "ERR HIDIOCSFEATURE failed: {detail} (errno {errno}).",
+            detail=detail,
+            errno=exc.errno)
+
+    # The vendor DLL dispatches ProtocolDataUpdate records through
+    # HidD_SetFeature, not WriteFile. For the EXE's UsbServerC_Start path,
+    # the DLL mode flag is 0 and the feature report mode byte must be 0x02. Linux hidraw's equivalent is
+    # HIDIOCSFEATURE(len), whose buffer includes the report ID (0x08).
+    # Allow the receiver firmware to apply the value before reading it back.
+    time.sleep(0.25)
+    actual = read_setting_field(fd, field_index, fast=False, flush=True)
+    if actual == value:
+        state[key] = str(value)
+        if key == "dpi":
+            state["dpi_index"] = f"{value:02x}"
+            state["dpi"] = str(DPI_GRADES.get(mid, DPI_GRADES[0x01])[value])
+        write_state(state)
+        return tr("OK Confirmed: {display}.", display=display)
+    if actual is None:
+        return tr(
+            "ERR {display} was sent, but the receiver did not return a read-back "
+            "confirmation.",
+            display=display)
+    return tr(
+        "ERR {display} was sent, but the read-back returned {actual}; the "
+        "setting is unconfirmed.",
+        display=display,
+        actual=actual)
+
+
+# ---------------------------------------------------------------------------
+# v1.12: performance settings, buttons, shortcuts and macros.
+#
+# Everything below is derived from the vendor program (FunctionSet,
+# ProtocolDataUpdate and Buttoninterface): see PROTOCOL_NOTES.md. The button
+# and macro writes are bulk flash writes (10-byte chunks, additive 0x55
+# checksums) that are always verified by reading the flash back.
+# ---------------------------------------------------------------------------
+import json
+import unicodedata
+
+CONFIG_DIR = Path.home() / ".config" / "gravastar-battery"
+MACRO_LIBRARY_FILE = CONFIG_DIR / "macros.json"
+BUTTON_BACKUP_FILE = CONFIG_DIR / "buttons-backup.json"
+BUTTON_ORIGINAL_BACKUP_FILE = CONFIG_DIR / "buttons-backup-original.json"
+
+BUTTON_COUNT = 6
+# Slot order as stored in the mouse: slot 3 holds mouse button 4 (mask 8 = Back) and slot 4
+# holds button 5 (mask 16 = Forward). v2.0.0-2.0.2 had these two swapped (guessed from the
+# order of the vendor handlers); a real M1 Pro read back slot 3 = mask 8 with nothing changed.
+BUTTON_LABELS = (N_("Left"), N_("Right"), N_("Middle"), N_("Back"), N_("Forward"), N_("DPI"))
+# Factory functions (type, p1, p2): every slot starts as its own physical button.
+BUTTON_DEFAULTS = ((1, 1, 0), (1, 2, 0), (1, 4, 0), (1, 8, 0), (1, 16, 0), (2, 1, 0))
+KEY_SLOT_ADDRESS = 0x60
+KEY_SLOT_STRIDE = 4
+SHORTCUT_ADDRESS = 0x100
+SHORTCUT_STRIDE = 0x20
+MACRO_ADDRESS = 0x300
+MACRO_STRIDE = 0x180
+MACRO_NAME_BYTES = 30
+MACRO_MAX_EVENTS = 70
+MACRO_DEFAULT_DELAY_MS = 10
+MACRO_MAX_DELAY_MS = 0xFFFF
+MACRO_MAX_REPEAT = 99
+SHORTCUT_MAX_ITEMS = 3
+FLASH_CHUNK = 10
+FLASH_CHUNK_PAUSE = 0.02
+FLASH_SETTLE = 0.30
+FLASH_WRITE_ATTEMPTS = 2
+
+(KT_DISABLED, KT_MOUSE, KT_DPI, KT_SCROLL_H, KT_FIRE, KT_SHORTCUT, KT_MACRO,
+ KT_RATE, KT_LIGHT, KT_PROFILE, KT_DPI_LOCK, KT_SCROLL_V) = range(12)
+
+MOUSE_BUTTON_MASKS = {"left": 1, "right": 2, "middle": 4, "back": 8, "forward": 16}
+MOUSE_BUTTON_NAMES = {mask: name for name, mask in MOUSE_BUTTON_MASKS.items()}
+MOUSE_BUTTON_LABELS = {"left": N_("Left button"), "right": N_("Right button"),
+                       "middle": N_("Middle button"), "back": N_("Back"),
+                       "forward": N_("Forward")}
+DPI_ACTIONS = {"loop": 1, "up": 2, "down": 3}
+DPI_ACTION_LABELS = {"loop": N_("DPI: next level (loop)"), "up": N_("DPI +"), "down": "DPI −"}
+SCROLL_ACTIONS = {"left": (KT_SCROLL_H, 1), "right": (KT_SCROLL_H, 2),
+                  "up": (KT_SCROLL_V, 1), "down": (KT_SCROLL_V, 2)}
+SCROLL_LABELS = {"left": N_("Scroll left"), "right": N_("Scroll right"),
+                 "up": N_("Scroll up"), "down": N_("Scroll down")}
+LIGHT_TOGGLES = {"all": 0, "dpi": 1, "logo": 3, "strip": 4}
+LIGHT_TOGGLE_LABELS = {"all": N_("All lighting on/off"),
+                       "dpi": N_("DPI indicator on/off"),
+                       "logo": N_("Logo on/off"), "strip": N_("LED strip on/off")}
+FIRE_MAX_TIMES = 3
+FIRE_MIN_INTERVAL = 10
+FIRE_MAX_INTERVAL = 255
+
+# Consumer (media) usages used by the vendor "Media Key" list.
+CONSUMER_KEYS = (
+    ("play_pause", N_("Play/Pause"), 0x00CD),
+    ("next", N_("Next track"), 0x00B5),
+    ("prev", N_("Previous track"), 0x00B6),
+    ("stop", N_("Stop"), 0x00B7),
+    ("mute", N_("Mute"), 0x00E2),
+    ("volume_up", N_("Volume +"), 0x00E9),
+    ("volume_down", N_("Volume −"), 0x00EA),
+    ("player", N_("Media player"), 0x0183),
+    ("email", N_("Email"), 0x018A),
+    ("calculator", N_("Calculator"), 0x0192),
+    ("explorer", N_("File explorer"), 0x0194),
+    ("browser_home", N_("Browser home"), 0x0223),
+    ("browser_back", N_("Browser: back"), 0x0224),
+    ("browser_forward", N_("Browser: forward"), 0x0225),
+    ("browser_stop", N_("Browser: stop"), 0x0226),
+    ("browser_refresh", N_("Browser: refresh"), 0x0227),
+    ("browser_search", N_("Browser: search"), 0x0221),
+    ("browser_favorites", N_("Browser: favourites"), 0x022A),
+)
+CONSUMER_BY_ID = {name: usage for name, _label, usage in CONSUMER_KEYS}
+CONSUMER_BY_USAGE = {usage: name for name, _label, usage in CONSUMER_KEYS}
+CONSUMER_LABELS = {name: label for name, label, _usage in CONSUMER_KEYS}
+
+MODIFIER_MASKS = {"CTRL": 0x01, "SHIFT": 0x02, "ALT": 0x04, "WIN": 0x08,
+                  "RCTRL": 0x10, "RSHIFT": 0x20, "RALT": 0x40, "RWIN": 0x80}
+MODIFIER_ALIASES = {"CONTROL": "CTRL", "META": "WIN", "SUPER": "WIN", "GUI": "WIN",
+                    "ALTGR": "RALT", "RCONTROL": "RCTRL", "RMETA": "RWIN",
+                    "RSUPER": "RWIN"}
+LEFT_MODIFIER_MASK = 0x0F
+
+
+def _build_key_tables():
+    canonical = {}
+    for index, char in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        canonical[char] = 0x04 + index
+    for index, char in enumerate("123456789"):
+        canonical[char] = 0x1E + index
+    canonical["0"] = 0x27
+    canonical.update({
+        "ENTER": 0x28, "ESC": 0x29, "BACKSPACE": 0x2A, "TAB": 0x2B, "SPACE": 0x2C,
+        "MINUS": 0x2D, "EQUALS": 0x2E, "LBRACKET": 0x2F, "RBRACKET": 0x30,
+        "BACKSLASH": 0x31, "SEMICOLON": 0x33, "QUOTE": 0x34, "BACKTICK": 0x35,
+        "COMMA": 0x36, "PERIOD": 0x37, "SLASH": 0x38, "CAPSLOCK": 0x39,
+        "PRINTSCREEN": 0x46, "SCROLLLOCK": 0x47, "PAUSE": 0x48, "INSERT": 0x49,
+        "HOME": 0x4A, "PAGEUP": 0x4B, "DELETE": 0x4C, "END": 0x4D,
+        "PAGEDOWN": 0x4E, "RIGHT": 0x4F, "LEFT": 0x50, "DOWN": 0x51, "UP": 0x52,
+        "NUMLOCK": 0x53, "KP_DIVIDE": 0x54, "KP_MULTIPLY": 0x55,
+        "KP_MINUS": 0x56, "KP_PLUS": 0x57, "KP_ENTER": 0x58, "KP_PERIOD": 0x63,
+        "MENU": 0x65,
+    })
+    for number in range(1, 13):
+        canonical[f"F{number}"] = 0x3A + number - 1
+    for number in range(13, 25):
+        canonical[f"F{number}"] = 0x68 + number - 13
+    for number in range(1, 10):
+        canonical[f"KP_{number}"] = 0x59 + number - 1
+    canonical["KP_0"] = 0x62
+    aliases = {
+        "ESCAPE": "ESC", "RETURN": "ENTER", "DEL": "DELETE", "INS": "INSERT",
+        "PGUP": "PAGEUP", "PGDN": "PAGEDOWN", "PRTSC": "PRINTSCREEN",
+        "BKSP": "BACKSPACE", "CAPS": "CAPSLOCK", "APPS": "MENU",
+        "DASH": "MINUS", "EQUAL": "EQUALS", "SPACEBAR": "SPACE",
+    }
+    parse_table = dict(canonical)
+    for alias, target in aliases.items():
+        parse_table[alias] = canonical[target]
+    reverse = {usage: name for name, usage in canonical.items()}
+    return parse_table, reverse
+
+
+KEY_USAGE_BY_NAME, KEY_NAME_BY_USAGE = _build_key_tables()
+KEY_NAME_LIST = tuple(sorted(
+    {name for name in KEY_USAGE_BY_NAME},
+    key=lambda name: (KEY_USAGE_BY_NAME[name], name)))
+
+# US-layout text typing for the macro "type" command: char -> (shift, usage).
+_TYPE_PLAIN = {" ": 0x2C, "-": 0x2D, "=": 0x2E, "[": 0x2F, "]": 0x30, "\\": 0x31,
+               ";": 0x33, "'": 0x34, "`": 0x35, ",": 0x36, ".": 0x37, "/": 0x38}
+_TYPE_SHIFTED = {"!": 0x1E, "@": 0x1F, "#": 0x20, "$": 0x21, "%": 0x22, "^": 0x23,
+                 "&": 0x24, "*": 0x25, "(": 0x26, ")": 0x27, "_": 0x2D, "+": 0x2E,
+                 "{": 0x2F, "}": 0x30, "|": 0x31, ":": 0x33, '"': 0x34, "~": 0x35,
+                 "<": 0x36, ">": 0x37, "?": 0x38}
+
+
+def data_checksum(data):
+    """Vendor data-block checksum: 0x55 minus the byte sum (mod 256)."""
+    return (0x55 - sum(data)) & 0xFF
+
+
+def ascii_name(text, limit=MACRO_NAME_BYTES):
+    """Transliterate to printable ASCII; the macro name has no function."""
+    text = unicodedata.normalize("NFKD", str(text or ""))
+    text = "".join(ch for ch in text if 32 <= ord(ch) < 127).strip()
+    return (text or "Macro")[:limit]
+
+
+# ----------------------------------------------------------- flash helpers
+
+def read_flash_block(fd, address, length, fast=False):
+    """Read an arbitrary flash range with 10-byte vendor reads."""
+    out = bytearray()
+    while len(out) < length:
+        step = min(FLASH_CHUNK, length - len(out))
+        part = read_flash_data(fd, address + len(out), step, fast=fast, flush=True)
+        if part is None:
+            return None
+        out += part
+    return bytes(out)
+
+
+def make_flash_write_reports(address, data):
+    """Split data into the vendor's 10-byte `08 07 00 hi lo n data… chk` reports."""
+    data = bytes(data)
+    if not data:
+        raise ValueError(tr("No data to write"))
+    if address < 0 or address + len(data) > 0x10000:
+        raise ValueError(tr("Address out of range"))
+    reports = []
+    for offset in range(0, len(data), FLASH_CHUNK):
+        part = data[offset:offset + FLASH_CHUNK]
+        chunk_address = address + offset
+        report = bytearray([0x08, 0x07, 0x00, (chunk_address >> 8) & 0xFF,
+                            chunk_address & 0xFF, len(part)]) + part
+        report += bytes(16 - len(report))
+        report.append((0x55 - sum(report[:16])) & 0xFF)
+        reports.append(bytes(report))
+    return reports
+
+
+def write_flash_block(fd, address, data, label):
+    """Write a block in chunks and verify it by reading the same range back."""
+    data = bytes(data)
+    reports = make_flash_write_reports(address, data)
+    detail = tr("no read-back after writing")
+    for attempt in range(1, FLASH_WRITE_ATTEMPTS + 1):
+        print(f"HID Feature TX [{label}@{address:04X}] {len(data)} B in {len(reports)} blocks (attempt {attempt})", flush=True)
+        try:
+            for report in reports:
+                send_feature_report(fd, report)
+                time.sleep(FLASH_CHUNK_PAUSE)
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
+            return False, tr(
+                "HIDIOCSFEATURE failed: {reason} (errno {errno})",
+                reason=reason,
+                errno=exc.errno)
+        time.sleep(FLASH_SETTLE)
+        actual = read_flash_block(fd, address, len(data))
+        if actual == data:
+            return True, tr("confirmed by reading the mouse memory")
+        if actual is None:
+            detail = tr("the mouse did not respond to the verification read")
+        else:
+            detail = tr("the verification read differs from the written data")
+    return False, detail
+
+
+# ------------------------------------------------------------ key function
+
+def make_key_slot_bytes(ftype, p1, p2):
+    values = (int(ftype), int(p1), int(p2))
+    if any(not 0 <= value <= 0xFF for value in values):
+        raise ValueError(tr("Invalid button function"))
+    return bytes(values) + bytes([data_checksum(values)])
+
+
+def read_key_slots(fd):
+    """Return six dicts {type,p1,p2,valid} or None when the read fails."""
+    raw = read_flash_block(fd, KEY_SLOT_ADDRESS, KEY_SLOT_STRIDE * BUTTON_COUNT)
+    if raw is None:
+        return None
+    slots = []
+    for index in range(BUTTON_COUNT):
+        ftype, p1, p2, checksum = raw[index * KEY_SLOT_STRIDE:(index + 1) * KEY_SLOT_STRIDE]
+        slots.append({"type": ftype, "p1": p1, "p2": p2,
+                      "valid": checksum == data_checksum((ftype, p1, p2))})
+    return slots
+
+
+def slot_is_left_click(slot):
+    return slot["type"] == KT_MOUSE and bool(slot["p1"] & 1)
+
+
+def left_click_guard(slots, index, new_function):
+    """The vendor refuses configurations without any left-click button."""
+    candidate = [dict(slot) for slot in slots]
+    candidate[index] = {"type": new_function[0], "p1": new_function[1],
+                        "p2": new_function[2], "valid": True}
+    if any(slot_is_left_click(slot) for slot in candidate):
+        return None
+    return (tr(
+        "At least one button must remain the left mouse button — otherwise "
+        "clicking would no longer be possible. Change rejected."))
+
+
+# ------------------------------------------------------ shortcut encoding
+
+def parse_key_token(token, allow_right):
+    """Return ('mod'|'key', code) for one combo token or raise ValueError."""
+    name = token.strip().upper().replace("-", "_") if token.strip() not in ("-",) else "MINUS"
+    if not name:
+        raise ValueError(tr("Empty shortcut item"))
+    name = MODIFIER_ALIASES.get(name, name)
+    if name in MODIFIER_MASKS:
+        mask = MODIFIER_MASKS[name]
+        if mask > LEFT_MODIFIER_MASK and not allow_right:
+            raise ValueError(tr("The modifier {name} is available only in macros", name=name))
+        return "mod", mask
+    if name in KEY_USAGE_BY_NAME:
+        return "key", KEY_USAGE_BY_NAME[name]
+    if name.startswith("HID_0X"):
+        try:
+            usage = int(name[4:], 16)
+        except ValueError:
+            usage = -1
+        if 1 <= usage <= 0xE7:
+            return "key", usage
+    raise ValueError(tr("Unknown key “{token}”", token=token))
+
+
+def parse_key_combo(text, allow_right=False):
+    """Parse CTRL+SHIFT+A into [('mod',1),('mod',2),('key',4)] (order kept)."""
+    text = str(text).strip()
+    if not text:
+        raise ValueError(tr("Enter a key or a shortcut"))
+    tokens = text.split("+") if text != "+" else ["+"]
+    if "" in tokens:   # "CTRL++" style input for the plus key is not supported
+        raise ValueError(tr("The + sign separates keys; use the name KP_PLUS or EQUALS"))
+    items = []
+    for token in tokens:
+        item = parse_key_token(token, allow_right)
+        if item in items:
+            raise ValueError(tr("The same key was given twice"))
+        items.append(item)
+    return items
+
+
+def combo_to_text(items):
+    names = []
+    for kind, code in items:
+        if kind == "mod":
+            names.append(next((name for name, mask in MODIFIER_MASKS.items() if mask == code),
+                              f"MOD_0x{code:02X}"))
+        else:
+            names.append(KEY_NAME_BY_USAGE.get(code, f"HID_0x{code:02X}"))
+    return "+".join(names)
+
+
+def combo_to_shortcut_items(items):
+    """Map combo items to (b1,b2,b3): modifier b1=0, key b1=1."""
+    return [(0, code, 0) if kind == "mod" else (1, code, 0) for kind, code in items]
+
+
+def make_shortcut_buffer(items):
+    """Build `[N][N×3][chk]` with N = 2M: presses in order, releases reversed."""
+    count = len(items)
+    if not 1 <= count <= SHORTCUT_MAX_ITEMS:
+        raise ValueError(tr(
+            "A shortcut can have at most {shortcut_max_items} keys (including "
+            "modifiers)",
+            shortcut_max_items=SHORTCUT_MAX_ITEMS))
+    buf = bytearray([2 * count])
+    for b1, b2, b3 in items:
+        buf += bytes([0x80 | b1, b2, b3])
+    for b1, b2, b3 in reversed(items):
+        buf += bytes([0x40 | b1, b2, b3])
+    buf.append(data_checksum(buf))
+    return bytes(buf)
+
+
+def decode_shortcut_buffer(raw):
+    """Return the pressed items [(b1,b2,b3)] or None for an invalid buffer."""
+    if not raw:
+        return None
+    n = raw[0]
+    if n < 2 or n % 2 or n // 2 > SHORTCUT_MAX_ITEMS or len(raw) < 3 * n + 2:
+        return None
+    if raw[3 * n + 1] != data_checksum(raw[:3 * n + 1]):
+        return None
+    items = []
+    for index in range(n // 2):
+        flag_b1, b2, b3 = raw[1 + 3 * index:4 + 3 * index]
+        if not flag_b1 & 0x80:
+            return None
+        items.append((flag_b1 & 0x3F, b2, b3))
+    return items
+
+
+def shortcut_items_to_spec(items):
+    if len(items) == 1 and items[0][0] == 2:
+        usage = items[0][1] | (items[0][2] << 8)
+        return "media:" + CONSUMER_BY_USAGE.get(usage, f"0x{usage:04X}")
+    combo = []
+    for b1, b2, _b3 in items:
+        if b1 == 0:
+            combo.append(("mod", b2))
+        elif b1 == 1:
+            combo.append(("key", b2))
+        else:
+            return None
+    return "key:" + combo_to_text(combo)
+
+
+# ---------------------------------------------------------- button specs
+
+def parse_button_spec(spec):
+    """Parse the whitespace-free button specification used by the UI.
+
+    Returns (type, p1, p2, shortcut_buffer_or_None). Raises ValueError.
+    """
+    spec = str(spec).strip()
+    kind, _, arg = spec.partition(":")
+    kind = kind.lower()
+    if kind == "off":
+        return KT_DISABLED, 0, 0, None
+    if kind == "mouse":
+        mask = MOUSE_BUTTON_MASKS.get(arg.lower())
+        if mask is None:
+            raise ValueError(tr("Unknown mouse button"))
+        return KT_MOUSE, mask, 0, None
+    if kind == "dpi":
+        value = DPI_ACTIONS.get(arg.lower())
+        if value is None:
+            raise ValueError(tr("Unknown DPI action"))
+        return KT_DPI, value, 0, None
+    if kind == "scroll":
+        entry = SCROLL_ACTIONS.get(arg.lower())
+        if entry is None:
+            raise ValueError(tr("Unknown scroll direction"))
+        return entry[0], entry[1], 0, None
+    if kind == "fire":
+        try:
+            times_text, interval_text = arg.split(":")
+            times, interval = int(times_text), int(interval_text)
+        except ValueError:
+            raise ValueError(tr("Fire key: format fire:REPEATS:INTERVAL")) from None
+        if not 0 <= times <= FIRE_MAX_TIMES:
+            raise ValueError(tr("Fire key: repeats 0–{fire_max_times}", fire_max_times=FIRE_MAX_TIMES))
+        if not FIRE_MIN_INTERVAL <= interval <= FIRE_MAX_INTERVAL:
+            raise ValueError(tr(
+                "Fire key: interval {fire_min_interval}–{fire_max_interval} ms",
+                fire_min_interval=FIRE_MIN_INTERVAL,
+                fire_max_interval=FIRE_MAX_INTERVAL))
+        return KT_FIRE, times, interval, None
+    if kind == "key":
+        items = combo_to_shortcut_items(parse_key_combo(arg, allow_right=False))
+        return KT_SHORTCUT, 0, 0, make_shortcut_buffer(items)
+    if kind == "media":
+        usage = CONSUMER_BY_ID.get(arg.lower())
+        if usage is None:
+            try:
+                usage = int(arg, 16) if arg.lower().startswith("0x") else None
+            except ValueError:
+                usage = None
+        if usage is None or not 1 <= usage <= 0xFFFF:
+            raise ValueError(tr("Unknown media key"))
+        return KT_SHORTCUT, 0, 0, make_shortcut_buffer([(2, usage & 0xFF, usage >> 8)])
+    if kind == "rate":
+        return 7, 0, 0, None
+    if kind == "light":
+        value = LIGHT_TOGGLES.get(arg.lower())
+        if value is None:
+            raise ValueError(tr("Unknown lighting switch"))
+        return KT_LIGHT, value, 0, None
+    if kind == "profile":
+        return KT_PROFILE, 0, 0, None
+    raise ValueError(tr("Unsupported button function type"))
+
+
+def describe_key_function(ftype, p1, p2, spec=None):
+    """Translated description of one slot for the UI."""
+    if ftype == KT_DISABLED:
+        return tr("Disabled")
+    if ftype == KT_MOUSE:
+        names = [tr(MOUSE_BUTTON_LABELS[name]) for name, mask in MOUSE_BUTTON_MASKS.items()
+                 if p1 & mask]
+        return " + ".join(names) if names else tr("Mouse button (mask {p1})", p1=p1)
+    if ftype == KT_DPI:
+        for name, value in DPI_ACTIONS.items():
+            if value == p1:
+                return tr(DPI_ACTION_LABELS[name])
+        return tr("DPI switching ({p1})", p1=p1)
+    if ftype in (KT_SCROLL_H, KT_SCROLL_V):
+        for name, (kind, value) in SCROLL_ACTIONS.items():
+            if kind == ftype and value == p1:
+                return tr(SCROLL_LABELS[name])
+        return tr("Scrolling ({p1})", p1=p1)
+    if ftype == KT_FIRE:
+        return tr("Fire key: {p1} rep., interval {p2} ms", p1=p1, p2=p2)
+    if ftype == KT_SHORTCUT:
+        if spec and spec.startswith("media:"):
+            ident = spec[6:]
+            return tr(CONSUMER_LABELS[ident]) if ident in CONSUMER_LABELS else tr("Media key {ident}", ident=ident)
+        if spec and spec.startswith("key:"):
+            return tr("Shortcut: {keys}", keys=spec[4:])
+        return tr("Keyboard shortcut (unreadable)")
+    if ftype == KT_MACRO:
+        return tr("Macro (repeats: {p2})", p2=p2)
+    if ftype == 7:
+        return tr("Report rate switching")
+    if ftype == KT_LIGHT:
+        for name, value in LIGHT_TOGGLES.items():
+            if value == p1:
+                return tr(LIGHT_TOGGLE_LABELS[name])
+        return tr("Lighting ({p1})", p1=p1)
+    if ftype == KT_PROFILE:
+        return tr("Profile switching")
+    if ftype == KT_DPI_LOCK:
+        return tr("DPI lock (set in the manufacturer's software)")
+    return tr("Unknown function ({ftype}, {p1}, {p2})", ftype=ftype, p1=p1, p2=p2)
+
+
+# ------------------------------------------------------------------ macros
+
+def _mouse_name_to_mask(token):
+    mask = MOUSE_BUTTON_MASKS.get(token.strip().lower())
+    if mask is None:
+        raise ValueError(tr("Unknown mouse button “{token}” (left, right, middle, back, forward)", token=token))
+    return mask
+
+
+def compile_macro_script(script):
+    """Compile the text script to [(flag, b1, b2, b3, delay_ms)].
+
+    Commands (one per line, `#` starts a comment):
+      key CTRL+C      press and release a key or combination
+      down / up COMBO hold or release keys (up must follow a matching down)
+      click left      mouse click: left right middle back forward
+      mdown / mup BTN hold or release a mouse button
+      type Hello      type ASCII text (US keyboard layout)
+      delay 100       wait N ms after the previous action
+      raw 0x81 0x04 0 write one raw event (flag|b1, b2, b3)
+    """
+    events = []
+    held_keys = []      # (b1, b2) pressed and not yet released, in order
+    default = MACRO_DEFAULT_DELAY_MS
+
+    def add(flag, b1, b2, b3=0):
+        events.append([flag, b1, b2, b3, default])
+
+    def press(b1, b2, b3=0):
+        add(0x80, b1, b2, b3)
+        held_keys.append((b1, b2))
+
+    def release(b1, b2, b3=0):
+        add(0x40, b1, b2, b3)
+        if (b1, b2) in held_keys:
+            held_keys.remove((b1, b2))
+
+    for number, raw_line in enumerate(str(script).replace("\r", "").split("\n"), 1):
+        stripped = raw_line.strip()
+        if stripped.lower().startswith("type "):
+            line = stripped           # typed text may legitimately contain '#'
+        else:
+            line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        command, _, argument = line.partition(" ")
+        command = command.lower()
+        argument = argument.strip()
+        try:
+            if command in ("key", "down", "up"):
+                items = [(0, code) if kind == "mod" else (1, code)
+                         for kind, code in parse_key_combo(argument, allow_right=True)]
+                if command == "key":
+                    for b1, b2 in items:
+                        press(b1, b2)
+                    for b1, b2 in reversed(items):
+                        release(b1, b2)
+                elif command == "down":
+                    for b1, b2 in items:
+                        press(b1, b2)
+                else:
+                    for b1, b2 in reversed(items):
+                        if (b1, b2) not in held_keys:
+                            raise ValueError(tr("“up” without a preceding “down” for this key"))
+                        release(b1, b2)
+            elif command in ("click", "mdown", "mup"):
+                mask = _mouse_name_to_mask(argument)
+                if command == "click":
+                    press(4, mask)
+                    release(4, mask)
+                elif command == "mdown":
+                    press(4, mask)
+                else:
+                    if (4, mask) not in held_keys:
+                        raise ValueError(tr("“mup” without a preceding “mdown” for this button"))
+                    release(4, mask)
+            elif command == "type":
+                text = line[len("type"):].lstrip(" ")
+                if not text:
+                    raise ValueError(tr("No text to type"))
+                for char in text:
+                    shift = False
+                    if char.isascii() and char.isalpha():
+                        usage = 0x04 + ord(char.upper()) - ord("A")
+                        shift = char.isupper()
+                    elif char.isascii() and char.isdigit():
+                        usage = KEY_USAGE_BY_NAME[char]
+                    elif char in _TYPE_PLAIN:
+                        usage = _TYPE_PLAIN[char]
+                    elif char in _TYPE_SHIFTED:
+                        usage, shift = _TYPE_SHIFTED[char], True
+                    else:
+                        raise ValueError(tr(
+                            "The character “{char}” is not supported by the type command",
+                            char=char))
+                    if shift:
+                        press(0, MODIFIER_MASKS["SHIFT"])
+                    press(1, usage)
+                    release(1, usage)
+                    if shift:
+                        release(0, MODIFIER_MASKS["SHIFT"])
+            elif command == "delay":
+                if not events:
+                    raise ValueError(tr("“delay” must follow an action"))
+                try:
+                    value = int(argument)
+                except ValueError:
+                    raise ValueError(tr("“delay” requires a number of milliseconds")) from None
+                if not 0 <= value <= MACRO_MAX_DELAY_MS:
+                    raise ValueError(tr(
+                        "The delay must be within 0–{macro_max_delay_ms} ms",
+                        macro_max_delay_ms=MACRO_MAX_DELAY_MS))
+                events[-1][4] = value
+            elif command == "raw":
+                values = [int(part, 0) for part in argument.split()]
+                if len(values) != 3 or any(not 0 <= value <= 0xFF for value in values):
+                    raise ValueError(tr("“raw” requires three bytes: raw 0x81 0x04 0x00"))
+                events.append([values[0] & 0xC0, values[0] & 0x3F, values[1], values[2], default])
+            else:
+                raise ValueError(tr("Unknown command “{command}”", command=command))
+        except ValueError as exc:
+            raise ValueError(tr("line {number}: {exc}", number=number, exc=exc)) from None
+        if len(events) > MACRO_MAX_EVENTS:
+            raise ValueError(tr(
+                "line {number}: a macro can have at most {macro_max_events} events (a "
+                "press and a release are separate events)",
+                number=number,
+                macro_max_events=MACRO_MAX_EVENTS))
+
+    for b1, b2 in reversed(list(held_keys)):
+        release(b1, b2)    # never leave a key or button held after the macro
+    if len(events) > MACRO_MAX_EVENTS:
+        raise ValueError(tr(
+            "a macro can have at most {macro_max_events} events",
+            macro_max_events=MACRO_MAX_EVENTS))
+    if not events:
+        raise ValueError(tr("The macro is empty — add at least one action"))
+    return [tuple(event) for event in events]
+
+
+def make_macro_block(name, events):
+    """Wire block: [nameLen][name 30 B, 0xFF pad][E][E×5][chk]."""
+    if not 1 <= len(events) <= MACRO_MAX_EVENTS:
+        raise ValueError(tr("Invalid number of macro events"))
+    name_bytes = ascii_name(name).encode("ascii")
+    buf = bytearray([len(name_bytes)]) + name_bytes
+    buf += b"\xFF" * (MACRO_NAME_BYTES - len(name_bytes))
+    buf.append(len(events))
+    for flag, b1, b2, b3, delay in events:
+        buf += bytes([flag | b1, b2, b3, (delay >> 8) & 0xFF, delay & 0xFF])
+    buf.append(data_checksum(buf[0x1F:]))
+    return bytes(buf)
+
+
+def macro_block_length(event_count):
+    return 0x21 + 5 * event_count
+
+
+def decode_macro_block(raw):
+    """Return (name, events) for a valid wire block, else None."""
+    if not raw or len(raw) < 0x20:
+        return None
+    count = raw[0x1F]
+    if not 1 <= count <= MACRO_MAX_EVENTS or len(raw) < macro_block_length(count):
+        return None
+    if raw[0x20 + 5 * count] != data_checksum(raw[0x1F:0x20 + 5 * count]):
+        return None
+    name_length = min(raw[0], MACRO_NAME_BYTES)
+    name = bytes(raw[1:1 + name_length]).decode("ascii", errors="replace")
+    events = []
+    for index in range(count):
+        flag_b1, b2, b3, delay_hi, delay_lo = raw[0x20 + 5 * index:0x25 + 5 * index]
+        events.append((flag_b1 & 0xC0, flag_b1 & 0x3F, b2, b3, (delay_hi << 8) | delay_lo))
+    return name, events
+
+
+_TYPE_CHAR_TABLES = []
+
+
+def _type_char_tables():
+    """(plain, shifted): usage -> character, the inverse of what the "type" command presses."""
+    if not _TYPE_CHAR_TABLES:
+        plain, shifted = {}, {}
+        for offset, letter in enumerate("abcdefghijklmnopqrstuvwxyz"):
+            plain[0x04 + offset] = letter
+            shifted[0x04 + offset] = letter.upper()
+        for digit in "0123456789":
+            plain[KEY_USAGE_BY_NAME[digit]] = digit
+        for char, usage in _TYPE_PLAIN.items():
+            plain[usage] = char
+        for char, usage in _TYPE_SHIFTED.items():
+            shifted[usage] = char
+        _TYPE_CHAR_TABLES.append((plain, shifted))
+    return _TYPE_CHAR_TABLES[0]
+
+
+def macro_events_to_script(events):
+    """Turn the mouse's press/release events back into a readable script.
+
+    The mouse keeps only events, never the text that was typed, so this rebuilds the commands
+    that produce exactly these events: runs of typed characters become `type`, a press of
+    keys followed by their release in reverse order becomes `key A+B`, a press and release
+    of a mouse button becomes `click`, and anything else stays `down`/`up`/`mdown`/`mup`
+    (or `raw`). Compiling the result gives the same events again (the tests check this).
+    """
+    events = [tuple(event) for event in events]
+    count = len(events)
+    default = MACRO_DEFAULT_DELAY_MS
+    plain, shifted = _type_char_tables()
+    shift_mask = MODIFIER_MASKS["SHIFT"]
+    mask_names = {mask: name for name, mask in MODIFIER_MASKS.items()}
+
+    def token(index):
+        """('key', usage) or ('mod', mask) for the event at index, else None."""
+        flag, b1, b2, b3, _delay = events[index]
+        if flag not in (0x80, 0x40) or b3:
+            return None
+        if b1 == 1 and 1 <= b2 <= 0xE7:
+            return ("key", b2)
+        if b1 == 0 and b2 in mask_names:
+            return ("mod", b2)
+        return None
+
+    def token_name(item):
+        kind, code = item
+        return mask_names[code] if kind == "mod" else KEY_NAME_BY_USAGE.get(code, f"HID_0x{code:02X}")
+
+    def char_at(index):
+        """(character, number of events) when a typed character starts at index."""
+        window = events[index:index + 4]
+        if len(window) >= 2:
+            press, release = window[0], window[1]
+            if (press[:4] == (0x80, 1, press[2], 0) and 1 <= press[2] <= 0xE7 and press[4] == default
+                    and release[:4] == (0x40, 1, press[2], 0) and press[2] in plain):
+                return plain[press[2]], 2
+        if len(window) == 4:
+            shift_down, press, release, shift_up = window
+            if (shift_down == (0x80, 0, shift_mask, 0, default)
+                    and press[:4] == (0x80, 1, press[2], 0) and press[4] == default
+                    and release[:4] == (0x40, 1, press[2], 0) and release[4] == default
+                    and shift_up[:4] == (0x40, 0, shift_mask, 0) and press[2] in shifted):
+                return shifted[press[2]], 4
+        return None
+
+    def typed_run(index):
+        """(text, number of events) for a run of typed characters, or None (needs 2+ characters)."""
+        chars = []
+        position = index
+        while True:
+            found = char_at(position)
+            if not found:
+                break
+            chars.append((found[0], position, found[1]))
+            position += found[1]
+            if events[position - 1][4] != default:
+                break          # a delay follows this character, so the run ends with it
+        while chars and chars[-1][0] == " ":
+            chars.pop()        # the type command trims spaces at the end of the text
+        if len(chars) < 2 or chars[0][0] == " ":
+            return None
+        last = chars[-1]
+        return "".join(char for char, _start, _size in chars), last[1] + last[2] - index
+
+    def key_combo(index):
+        """(combo text, number of events) for presses released in reverse order, or None."""
+        items = []
+        position = index
+        while (position < count and events[position][0] == 0x80 and events[position][4] == default
+               and token(position) is not None and token(position) not in items):
+            items.append(token(position))
+            position += 1
+        size = len(items)
+        if size == 0 or position + size > count:
+            return None
+        for n, item in enumerate(reversed(items)):
+            event = events[position + n]
+            if event[0] != 0x40 or token(position + n) != item or (n < size - 1 and event[4] != default):
+                return None
+        return "+".join(token_name(item) for item in items), 2 * size
+
+    def mouse_click(index):
+        if index + 1 >= count:
+            return None
+        press, release = events[index], events[index + 1]
+        if (press[:4] == (0x80, 4, press[2], 0) and press[2] in MOUSE_BUTTON_NAMES and press[4] == default
+                and release[:4] == (0x40, 4, press[2], 0)):
+            return MOUSE_BUTTON_NAMES[press[2]], 2
+        return None
+
+    lines = []
+    index = 0
+    while index < count:
+        run = typed_run(index)
+        if run:
+            lines.append("type " + run[0])
+            size = run[1]
+        elif key_combo(index):
+            combo = key_combo(index)
+            lines.append("key " + combo[0])
+            size = combo[1]
+        elif mouse_click(index):
+            click = mouse_click(index)
+            lines.append("click " + click[0])
+            size = click[1]
+        else:
+            flag, b1, b2, b3, _delay = events[index]
+            verb = "down" if flag == 0x80 else "up" if flag == 0x40 else None
+            item = token(index)
+            if verb and item:
+                lines.append(f"{verb} {token_name(item)}")
+            elif verb and b1 == 4 and b3 == 0 and b2 in MOUSE_BUTTON_NAMES:
+                lines.append(("mdown " if verb == "down" else "mup ") + MOUSE_BUTTON_NAMES[b2])
+            else:
+                lines.append(f"raw 0x{flag | b1:02X} 0x{b2:02X} 0x{b3:02X}")
+            size = 1
+        index += size
+        if events[index - 1][4] != default:
+            lines.append(f"delay {events[index - 1][4]}")
+    return "\n".join(lines)
+
+
+def read_macro_block(fd, slot):
+    """Read one macro slot from flash; returns (name, events) or None."""
+    base = MACRO_ADDRESS + MACRO_STRIDE * slot
+    head = read_flash_block(fd, base, 0x20)
+    if head is None or not 1 <= head[0x1F] <= MACRO_MAX_EVENTS:
+        return None
+    raw = read_flash_block(fd, base, macro_block_length(head[0x1F]))
+    return decode_macro_block(raw) if raw else None
+
+
+def read_shortcut_items(fd, slot):
+    base = SHORTCUT_ADDRESS + SHORTCUT_STRIDE * slot
+    raw = read_flash_block(fd, base, SHORTCUT_STRIDE)
+    return decode_shortcut_buffer(raw) if raw else None
+
+
+# --------------------------------------------------- button table / backup
+
+def read_buttons_info(fd):
+    """Read the full button table (with shortcut and macro payloads) for the UI."""
+    slots = read_key_slots(fd)
+    if slots is None:
+        return None
+    buttons = []
+    for index, slot in enumerate(slots):
+        ftype, p1, p2 = slot["type"], slot["p1"], slot["p2"]
+        spec = None
+        macro = None
+        if not slot["valid"]:
+            ftype, p1, p2 = BUTTON_DEFAULTS[index]
+        if ftype == KT_SHORTCUT:
+            items = read_shortcut_items(fd, index)
+            spec = shortcut_items_to_spec(items) if items else None
+        elif ftype == KT_MACRO:
+            decoded = read_macro_block(fd, index)
+            if decoded:
+                name, events = decoded
+                macro = {"name": name, "script": macro_events_to_script(events),
+                         "events": len(events)}
+        elif ftype == KT_MOUSE:
+            spec = "mouse:" + MOUSE_BUTTON_NAMES[p1] if p1 in MOUSE_BUTTON_NAMES else None
+        elif ftype == KT_DPI:
+            spec = "dpi:" + next((n for n, v in DPI_ACTIONS.items() if v == p1), "loop")
+        elif ftype in (KT_SCROLL_H, KT_SCROLL_V):
+            spec = "scroll:" + next((n for n, (k, v) in SCROLL_ACTIONS.items()
+                                     if k == ftype and v == p1), "up")
+        elif ftype == KT_FIRE:
+            spec = f"fire:{p1}:{p2}"
+        elif ftype == KT_LIGHT:
+            spec = "light:" + next((n for n, v in LIGHT_TOGGLES.items() if v == p1), "all")
+        elif ftype == 7:
+            spec = "rate"
+        elif ftype == KT_PROFILE:
+            spec = "profile"
+        elif ftype == KT_DISABLED:
+            spec = "off"
+        buttons.append({
+            "slot": index, "label": tr(BUTTON_LABELS[index]), "type": ftype,
+            "p1": p1, "p2": p2, "valid": slot["valid"], "spec": spec,
+            "text": describe_key_function(ftype, p1, p2, spec), "macro": macro,
+        })
+    return {"buttons": buttons}
+
+
+def backup_buttons(fd, force=False):
+    """Save the current key table, shortcuts and macros to ~/.config.
+
+    The very first backup is kept forever as buttons-backup-original.json;
+    the working backup is refreshed once per daemon run (or when forced).
+    """
+    if backup_buttons.done and not force:
+        return True, tr("a backup from this session already exists")
+    slots_raw = read_flash_block(fd, KEY_SLOT_ADDRESS, KEY_SLOT_STRIDE * BUTTON_COUNT)
+    if slots_raw is None:
+        return False, tr("cannot read the button table for the backup")
+    snapshot = {"created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "slots": slots_raw.hex(), "shortcuts": {}, "macros": {}}
+    for index in range(BUTTON_COUNT):
+        ftype = slots_raw[index * KEY_SLOT_STRIDE]
+        if ftype == KT_SHORTCUT:
+            raw = read_flash_block(fd, SHORTCUT_ADDRESS + SHORTCUT_STRIDE * index,
+                                   SHORTCUT_STRIDE)
+            if raw is not None:
+                snapshot["shortcuts"][str(index)] = raw.hex()
+        elif ftype == KT_MACRO:
+            base = MACRO_ADDRESS + MACRO_STRIDE * index
+            head = read_flash_block(fd, base, 0x20)
+            if head is not None and 1 <= head[0x1F] <= MACRO_MAX_EVENTS:
+                raw = read_flash_block(fd, base, macro_block_length(head[0x1F]))
+                if raw is not None:
+                    snapshot["macros"][str(index)] = raw.hex()
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if not BUTTON_ORIGINAL_BACKUP_FILE.exists():
+            BUTTON_ORIGINAL_BACKUP_FILE.write_text(json.dumps(snapshot), encoding="utf-8")
+        BUTTON_BACKUP_FILE.write_text(json.dumps(snapshot), encoding="utf-8")
+        backup_buttons.done = True
+    except OSError as exc:
+        return False, tr("cannot write the backup: {exc}", exc=exc)
+    return True, tr("backup saved")
+
+
+backup_buttons.done = False
+
+
+def write_key_slot(fd, slot, ftype, p1, p2):
+    block = make_key_slot_bytes(ftype, p1, p2)
+    return write_flash_block(fd, KEY_SLOT_ADDRESS + KEY_SLOT_STRIDE * slot, block,
+                             f"button_{slot}")
+
+
+def _parse_slot_index(text):
+    try:
+        slot = int(text, 10)
+    except (TypeError, ValueError):
+        raise ValueError(tr("Invalid button number")) from None
+    if not 0 <= slot < BUTTON_COUNT:
+        raise ValueError(tr("The button number must be within 0–5"))
+    return slot
+
+
+def set_button_function(fd, state, key, requested_value):
+    """Assign a function (button_N SPEC) with backup, guard and verification."""
+    try:
+        slot = _parse_slot_index(key.split("_", 1)[1])
+        ftype, p1, p2, shortcut = parse_button_spec(requested_value)
+    except ValueError as exc:
+        return f"ERR {exc}."
+    slots = read_key_slots(fd)
+    if slots is None:
+        return tr("ERR Cannot read the current buttons — change halted.")
+    guard = left_click_guard(slots, slot, (ftype, p1, p2))
+    if guard:
+        return f"ERR {guard}"
+    ok, detail = backup_buttons(fd)
+    if not ok:
+        return tr("ERR Change halted: {detail}.", detail=detail)
+    label = tr(BUTTON_LABELS[slot])
+    if shortcut is not None:
+        ok, detail = write_flash_block(
+            fd, SHORTCUT_ADDRESS + SHORTCUT_STRIDE * slot, shortcut, f"shortcut_{slot}")
+        if not ok:
+            return tr(
+                "ERR {label}: writing the shortcut failed: {detail}.",
+                label=label,
+                detail=detail)
+    ok, detail = write_key_slot(fd, slot, ftype, p1, p2)
+    if not ok:
+        return f"ERR {label}: {detail}."
+    return f"OK {label}: {describe_key_function(ftype, p1, p2, requested_value)} — {detail}."
+
+
+def set_macro_for_button(fd, state, key, requested_value):
+    """macro_N HEX(JSON {name, script, repeat}) — write macro data then bind it."""
+    try:
+        slot = _parse_slot_index(key.split("_", 1)[1])
+        payload = json.loads(bytes.fromhex(requested_value).decode("utf-8"))
+        script = str(payload.get("script", ""))
+        name = str(payload.get("name", "") or "Macro")
+        repeat = int(payload.get("repeat", 1))
+    except (ValueError, TypeError, AttributeError) as exc:
+        return tr("ERR Invalid macro data: {exc}.", exc=exc)
+    if not 1 <= repeat <= MACRO_MAX_REPEAT:
+        return tr(
+            "ERR The repeat count must be within 1–{macro_max_repeat}.",
+            macro_max_repeat=MACRO_MAX_REPEAT)
+    try:
+        events = compile_macro_script(script)
+        block = make_macro_block(name, events)
+    except ValueError as exc:
+        return tr("ERR Macro script: {exc}.", exc=exc)
+    slots = read_key_slots(fd)
+    if slots is None:
+        return tr("ERR Cannot read the current buttons — change halted.")
+    guard = left_click_guard(slots, slot, (KT_MACRO, slot, repeat))
+    if guard:
+        return f"ERR {guard}"
+    ok, detail = backup_buttons(fd)
+    if not ok:
+        return tr("ERR Change halted: {detail}.", detail=detail)
+    label = tr(BUTTON_LABELS[slot])
+    ok, detail = write_flash_block(fd, MACRO_ADDRESS + MACRO_STRIDE * slot, block,
+                                   f"macro_{slot}")
+    if not ok:
+        return tr("ERR {label}: writing the macro failed: {detail}.", label=label, detail=detail)
+    ok, detail = write_key_slot(fd, slot, KT_MACRO, slot, repeat)
+    if not ok:
+        return tr(
+            "ERR {label}: the macro was written, but assigning it to the button "
+            "failed: {detail}.",
+            label=label,
+            detail=detail)
+    return (tr(
+        "OK {label}: macro “{name}” ({count} events, repeats {repeat}) — "
+        "{detail}.",
+        label=label,
+        name=ascii_name(name),
+        count=len(events),
+        repeat=repeat,
+        detail=detail))
+
+
+def restore_button_defaults(fd, state):
+    """Restore the six factory functions (macro/shortcut data stay untouched)."""
+    ok, detail = backup_buttons(fd, force=True)
+    if not ok:
+        return tr("ERR Change halted: {detail}.", detail=detail)
+    for index, function in enumerate(BUTTON_DEFAULTS):
+        ok, detail = write_key_slot(fd, index, *function)
+        if not ok:
+            return (tr(
+                "ERR Restoring the factory button settings ({button}): {detail}.",
+                button=tr(BUTTON_LABELS[index]),
+                detail=detail))
+    return tr(
+        "OK The factory functions of all buttons were restored — confirmed by "
+        "read-back.")
+
+
+def restore_buttons_from_backup(fd, state, which):
+    """Write back buttons-backup-original.json (or buttons-backup.json)."""
+    path = BUTTON_ORIGINAL_BACKUP_FILE if which == "original" else BUTTON_BACKUP_FILE
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        slots_raw = bytes.fromhex(snapshot["slots"])
+        if len(slots_raw) != KEY_SLOT_STRIDE * BUTTON_COUNT:
+            raise ValueError(tr("corrupted button table"))
+        shortcuts = {int(i): bytes.fromhex(h) for i, h in snapshot.get("shortcuts", {}).items()}
+        macros = {int(i): bytes.fromhex(h) for i, h in snapshot.get("macros", {}).items()}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return tr("ERR Cannot load the backup ({name}): {exc}.", name=path.name, exc=exc)
+    for index, raw in sorted(shortcuts.items()):
+        ok, detail = write_flash_block(fd, SHORTCUT_ADDRESS + SHORTCUT_STRIDE * index,
+                                       raw, f"restore_shortcut_{index}")
+        if not ok:
+            return tr("ERR Restoring shortcut {index}: {detail}.", index=index, detail=detail)
+    for index, raw in sorted(macros.items()):
+        ok, detail = write_flash_block(fd, MACRO_ADDRESS + MACRO_STRIDE * index,
+                                       raw, f"restore_macro_{index}")
+        if not ok:
+            return tr("ERR Restoring macro {index}: {detail}.", index=index, detail=detail)
+    for index in range(BUTTON_COUNT):
+        chunk = slots_raw[index * KEY_SLOT_STRIDE:(index + 1) * KEY_SLOT_STRIDE]
+        ok, detail = write_flash_block(fd, KEY_SLOT_ADDRESS + KEY_SLOT_STRIDE * index,
+                                       chunk, f"restore_button_{index}")
+        if not ok:
+            return tr("ERR Restoring button {index}: {detail}.", index=index, detail=detail)
+    return tr(
+        "OK Buttons restored from the backup “{name}” ({created}).",
+        name=path.name,
+        created=snapshot.get('created', '?'))
+
+
+# ------------------------------------------------------------ macro library
+
+def load_macro_library():
+    try:
+        data = json.loads(MACRO_LIBRARY_FILE.read_text(encoding="utf-8"))
+        items = data.get("macros", [])
+        return [{"name": str(item.get("name", "")), "script": str(item.get("script", "")),
+                 "repeat": int(item.get("repeat", 1))}
+                for item in items if isinstance(item, dict) and item.get("name")]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def save_macro_library(items):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = MACRO_LIBRARY_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"macros": items}, ensure_ascii=False, indent=1),
+                         encoding="utf-8")
+    os.replace(temporary, MACRO_LIBRARY_FILE)
+
+
+def _hex_text(value):
+    return bytes.fromhex(value).decode("utf-8")
+
+
+def macro_library_command(argv):
+    """CLI: --macro-lib | --macro-lib-save HEXNAME HEXSCRIPT REPEAT | --macro-lib-delete HEXNAME."""
+    command = argv[0]
+    try:
+        if command == "--macro-lib":
+            print("OK " + json.dumps({"macros": load_macro_library()}, ensure_ascii=True))
+            return 0
+        if command == "--macro-lib-save" and len(argv) == 4:
+            name = _hex_text(argv[1]).strip()[:60]
+            script = _hex_text(argv[2])
+            repeat = int(argv[3])
+            if not name:
+                print(tr("ERR Enter a macro name."))
+                return 1
+            compile_macro_script(script)    # never store a script that cannot be written
+            items = [item for item in load_macro_library() if item["name"] != name]
+            items.append({"name": name, "script": script, "repeat": repeat})
+            save_macro_library(items)
+            print(tr("OK Macro “{name}” saved in the library.", name=name))
+            return 0
+        if command == "--macro-lib-delete" and len(argv) == 2:
+            name = _hex_text(argv[1]).strip()
+            items = [item for item in load_macro_library() if item["name"] != name]
+            save_macro_library(items)
+            print(tr("OK Macro “{name}” deleted from the library.", name=name))
+            return 0
+        if command == "--macro-check" and len(argv) == 2:
+            events = compile_macro_script(_hex_text(argv[1]))
+            print(tr(
+                "OK {count} events out of {macro_max_events}",
+                count=len(events),
+                macro_max_events=MACRO_MAX_EVENTS))
+            return 0
+    except (ValueError, OSError) as exc:
+        print(f"ERR {exc}")
+        return 1
+    print(tr("ERR Invalid use of the macro command."))
+    return 2
+
+
+CONTROL_MAX_REQUEST = 16384
+
+
+def read_control_line(client):
+    """Read one request line (newline-terminated, bounded)."""
+    data = b""
+    while b"\n" not in data and len(data) < CONTROL_MAX_REQUEST:
+        chunk = client.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data.decode("utf-8", errors="replace").strip()
+
+
+def handle_control_request(fd, state, mid, raw):
+    """Dispatch `set KEY VALUE` and `get api|state|buttons`; returns the reply line."""
+    parts = raw.split()
+    if len(parts) == 3 and parts[0] == "set":
+        return set_mouse_setting(fd, state, mid, parts[1], parts[2])
+    if len(parts) == 2 and parts[0] == "get" and parts[1] == "api":
+        return "OK " + json_dump(api_info())
+    if len(parts) == 2 and parts[0] == "get" and parts[1] == "state":
+        return "OK " + json_dump({"api": API_VERSION, "connected": True,
+                                  "state": state_to_dict(state)})
+    if len(parts) == 2 and parts[0] == "get" and parts[1] == "buttons":
+        if mid not in SUPPORTED_MIDS:
+            return tr("ERR Buttons are not available for this mouse profile (MID {mid}).", mid=f"{mid:02X}")
+        info = read_buttons_info(fd)
+        if info is None:
+            return tr("ERR Cannot read the buttons — the mouse did not respond.")
+        return "OK " + json.dumps(info, ensure_ascii=True, separators=(",", ":"))
+    return tr("ERR Invalid request.")
+
+
+def handle_control_connection(server, fd, state, mid):
+    """Serve one local QML command without opening a second hidraw handle."""
+    client, _ = server.accept()
+    try:
+        client.settimeout(30.0)
+        raw = read_control_line(client)
+        response = handle_control_request(fd, state, mid, raw)
+        words = raw.split()
+        label = " ".join(words[:2]) if words[:1] == ["get"] else (words[1] if len(words) > 1 else "?")
+        print(f"Mouse setting [{mid:02x}] {label}: {response[:200]}", flush=True)
+        client.sendall((response + "\n").encode("utf-8"))
+    except Exception as exc:
+        try:
+            client.sendall((f"ERR {exc}\n").encode("utf-8"))
+        except OSError:
+            pass
+    finally:
+        client.close()
+
+
+def send_control_line(line, timeout=40.0):
+    """CLI client used by the Plasma window; the service retains HID ownership."""
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(timeout)
+        client.connect(str(CONTROL_SOCKET))
+        client.sendall((line + "\n").encode("utf-8"))
+        response = b""
+        while not response.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            response += chunk
+        text = response.decode("utf-8", errors="replace").strip()
+        print(text or tr("ERR No response from the HID monitor."))
+        return 0 if text.startswith("OK") else 1
+    except (OSError, socket.timeout) as exc:
+        print(tr("ERR The settings monitor is unavailable: {exc}", exc=exc))
+        return 1
+    finally:
+        client.close()
+
+
+def send_control_request(key, value):
+    return send_control_line(f"set {key} {value}")
+
+
+def read_battery(fd, fast=False, flush=True):
+    response = query_report(
+        fd, BATTERY_REPORT, 0x04,
+        timeout=0.14 if fast else 0.9,
+        attempts=1 if fast else 2,
+        flush=flush,
+    )
+    if response is None:
+        if fast:
+            # In event-monitor mode, a sleeping mouse may not report battery.
+            # Keep the last battery state in QML but continue polling DPI.
+            return None
+        raise RuntimeError("No valid battery report (the mouse may be idle)")
+
+    percentage = response[6]
+    charging = response[7]
+    voltage_mv = (response[8] << 8) | response[9]
+
+    if not (0 <= percentage <= 100 and charging in (0, 1)):
+        raise RuntimeError("Invalid battery report values")
+    return percentage, charging, voltage_mv
+
+
+STATE_KEYS = (
+    "pct", "charging", "voltage", "mid", "pid", "dpi", "dpi_index",
+    "report_rate", "motion_sync", "angle_snapping", "ripple",
+    "light_mode", "light_red", "light_green", "light_blue", "light_speed",
+    "light_brightness", "light_enabled", "light_move_off_led", "light_off_time",
+    "lod", "debounce", "sensor_mode", "sleep_switch", "sleep_time",
+)
+STATE_DEFAULTS = {"pct": "NA", "charging": "NA", "voltage": 0, "mid": "-", "pid": "-"}
+
+
+def state_line(state):
+    """Stable whitespace-separated cache consumed by the Plasma QML view."""
+    return " ".join(str(state.get(key, STATE_DEFAULTS.get(key, "-"))) for key in STATE_KEYS)
+
+
+def _json_value(token):
+    """Cache token -> JSON value: numbers become ints, '-' and 'NA' become null."""
+    if token in ("-", "NA", ""):
+        return None
+    try:
+        return int(token)
+    except ValueError:
+        pass
+    try:
+        return int(token, 16) if token.lower().startswith("0x") else token
+    except ValueError:
+        return token
+
+
+def state_to_dict(source):
+    """Named fields from either a cache line (str) or a state dict."""
+    if isinstance(source, str):
+        tokens = source.split()
+        source = dict(zip(STATE_KEYS, tokens))
+    result = {}
+    for key in STATE_KEYS:
+        token = str(source.get(key, STATE_DEFAULTS.get(key, "-")))
+        # The receiver PID is hex text ("f548"), never a number.
+        result[key] = (None if token in ("-", "") else token) if key == "pid" else _json_value(token)
+    return result
+
+
+def api_info():
+    """Static description of the control protocol, available without the daemon."""
+    return {
+        "api": API_VERSION,
+        "version": VERSION,
+        "state_keys": list(STATE_KEYS),
+        "models": {f"{mid:02x}": {"sensor": MOUSE_SENSORS[mid], "lod": list(lod_values_for(mid))}
+                   for mid in sorted(SUPPORTED_MIDS)},
+        "socket": str(CONTROL_SOCKET),
+        "cache": str(STATE_FILE),
+        "language": read_language(),
+        "languages": [{"code": code, "name": name} for code, name in LANGUAGES],
+        "requests": [
+            "set KEY VALUE",
+            "get buttons",
+            "get state",
+            "get api",
+        ],
+        "replies": "one line: 'OK [payload]' or 'ERR message'; payloads of get are compact JSON",
+    }
+
+
+def json_dump(value):
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+
+def write_state(state):
+    """Atomically publish a small snapshot for the Plasma applet."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix="state.", dir=str(STATE_DIR), text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(state_line(state) + "\n")
+        # No fsync: this is a cache that the daemon rewrites within seconds, and a flush to disk
+        # only delays the moment the widget can see a new DPI (tens of ms on btrfs). An empty
+        # file after a crash is read as "no cache yet".
+        os.replace(temporary, STATE_FILE)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def read_cached_state():
+    try:
+        value = STATE_FILE.read_text(encoding="utf-8").strip()
+        if value:
+            print(value)
+            return 0
+    except OSError:
+        pass
+    print("ERR no-cache")
+    return 1
+
+
+def read_cached_json():
+    """`--json`: the cache as named fields for status bars and other front ends."""
+    try:
+        value = STATE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        value = ""
+    if not value:
+        print(json_dump({"api": API_VERSION, "connected": False, "state": None,
+                         "language": read_language()}))
+        return 1
+    state = state_to_dict(value)
+    connected = state.get("mid") is not None
+    print(json_dump({"api": API_VERSION, "connected": connected, "state": state,
+                     "language": read_language()}))
+    return 0
+
+
+# Same names as the Plasma widget's profile table (tests keep the two in step).
+MODEL_NAMES = {
+    0x01: "GravaStar M1",
+    0x02: "GravaStar M2",
+    0x03: "GravaStar X PRO",
+    0x04: "GravaStar X",
+    0x05: "GravaStar X AIR",
+}
+LOW_BATTERY_PERCENT = 20
+CRITICAL_BATTERY_PERCENT = 10
+
+
+def status_summary(cache_text):
+    """What a status bar needs from a cache line: model, battery, charging, DPI and a CSS-like class."""
+    state = state_to_dict(cache_text) if cache_text else {}
+    pct = state.get("pct")
+    connected = isinstance(pct, int) and 0 <= pct <= 100
+    mid = state.get("mid")
+    mid_number = mid if isinstance(mid, int) else None
+    if mid_number is None:
+        try:
+            mid_number = int(str(mid), 16)
+        except (TypeError, ValueError):
+            mid_number = None
+    model = MODEL_NAMES.get(mid_number) or (
+        f"GravaStar Mouse (MID {mid_number:02x})" if mid_number is not None else "GravaStar Mouse")
+    charging = bool(connected and state.get("charging") in (1, "1"))
+    dpi = state.get("dpi") if isinstance(state.get("dpi"), int) else None
+    if not connected:
+        level = "disconnected"
+    elif charging:
+        level = "charging"
+    elif pct <= CRITICAL_BATTERY_PERCENT:
+        level = "critical"
+    elif pct <= LOW_BATTERY_PERCENT:
+        level = "low"
+    else:
+        level = "ok"
+    return {"connected": connected, "model": model, "percentage": pct if connected else None,
+            "charging": charging, "dpi": dpi, "class": level}
+
+
+def status_lines(summary):
+    """(short text, tooltip) in the selected language for one status_summary()."""
+    if not summary["connected"]:
+        return "--", summary["model"] + "\n" + tr("Not connected")
+    text = f"{summary['percentage']}%" + (" \u26a1" if summary["charging"] else "")
+    tooltip = [summary["model"],
+               tr("Battery: {pct}%", pct=summary["percentage"])
+               + (" (" + tr("charging") + ")" if summary["charging"] else "")]
+    if summary["dpi"] is not None:
+        tooltip.append(tr("DPI: {dpi}", dpi=summary["dpi"]))
+    return text, "\n".join(tooltip)
+
+
+def read_cache_text():
+    try:
+        return STATE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def read_cached_text_line():
+    """`--text`: one line for status bars (i3blocks, polybar script modules, tmux, ...)."""
+    summary = status_summary(read_cache_text())
+    if not summary["connected"]:
+        print(tr("Not connected"))
+        return 0
+    text, _tooltip = status_lines(summary)
+    dpi = f"  DPI {summary['dpi']}" if summary["dpi"] is not None else ""
+    print(f"{summary['model']}  {text}{dpi}")
+    return 0
+
+
+def read_cached_waybar():
+    """`--waybar`: JSON for a waybar `custom` module with "return-type": "json"."""
+    summary = status_summary(read_cache_text())
+    text, tooltip = status_lines(summary)
+    print(json_dump({"text": text, "alt": summary["class"], "class": [summary["class"]],
+                     "tooltip": tooltip,
+                     "percentage": summary["percentage"] if summary["connected"] else 0}))
+    return 0
+
+
+def acquire_lock(blocking=False):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    flags = fcntl.LOCK_EX
+    if not blocking:
+        flags |= fcntl.LOCK_NB
+    try:
+        fcntl.flock(lock_fd, flags)
+    except BlockingIOError:
+        os.close(lock_fd)
+        return None
+    return lock_fd
+
+
+def initial_state():
+    return {
+        "pct": "NA", "charging": "NA", "voltage": 0,
+        "mid": "-", "pid": "-", "dpi": "-", "dpi_index": "-",
+        "report_rate": "-", "motion_sync": "-",
+        "angle_snapping": "-", "ripple": "-",
+        "light_mode": "-", "light_red": "-", "light_green": "-",
+        "light_blue": "-", "light_speed": "-", "light_brightness": "-",
+        "light_enabled": "-", "light_move_off_led": "-", "light_off_time": "-",
+        "lod": "-", "debounce": "-", "sensor_mode": "-",
+        "sleep_switch": "-", "sleep_time": "-",
+    }
+
+
+def update_identity_state(state, mid, pid):
+    state["mid"] = f"{mid:02x}"
+    state["pid"] = pid
+
+
+def apply_dpi_state(state, reading):
+    if reading is not None:
+        index, value = reading
+        state["dpi_index"] = f"{index:02x}"
+        state["dpi"] = str(value)
+
+
+def battery_level_from_voltage(table, voltage_mv, charging):
+    """Percentage for a voltage, as the vendor DLL computes it (HIDUsb.dll, 0x1800061c0).
+
+    The 21 table points are 0 %, 5 %, ... 100 %; the level is interpolated linearly inside the
+    5 % section with integer arithmetic. At or above the last point it is 100, or 99 while the
+    charging flag is 1. Below the first point it is 1. The vendor never returns 0 or 15 from here
+    (they become 1 and 16).
+    """
+    if voltage_mv >= table[20]:
+        return 99 if charging == 1 else 100
+    index = 0
+    while index < 21 and voltage_mv >= table[index]:
+        index += 1
+    if index >= 21:
+        return 0
+    if index == 0:
+        return 1
+    low = table[index - 1]
+    step = int((table[index] - low) / 5)
+    level = (5 * (index - 1) + (voltage_mv - low) // step) & 0xFF
+    if level == 0:
+        return 1
+    if level == 15:
+        return 16
+    return level
+
+
+class BatteryOptimizer:
+    """The vendor's battery smoothing, ported from the disassembly of HIDUsb.dll.
+
+    update() takes every successful battery report (the vendor's refresh + event handler) and
+    tick() is the timer function: every 10 s the shown value follows a level derived from the
+    voltage by one percentage point. While charging it rises one point per tick as long as the
+    voltage level is more than 10 points ahead; once the level is 95 or more and 85 is shown it
+    rises one point per 300 s up to 99; 100 is shown only after the receiver itself has reported
+    100 on ten consecutive 100 ms ticks. On battery it falls one point per tick while it is above
+    the voltage level. A mouse that stops answering stops the timer until it answers again.
+    """
+
+    def __init__(self, table=None):
+        self.table = tuple(table or BATTERY_TABLES[0x01])
+        self.shown = None          # what is displayed (None until the first report)
+        self.raw = 0               # percentage reported by the receiver
+        self.charging = 0
+        self.voltage = 0
+        self.target = 0            # level derived from the voltage
+        self.full_ticks = 0        # consecutive ticks with a 100 % report
+        self.armed = False
+        self.last_tick = 0.0
+        self.interval = 0.0
+
+    @classmethod
+    def for_mid(cls, mid):
+        return cls(BATTERY_TABLES.get(mid))
+
+    @staticmethod
+    def restored_level(saved, elapsed, target):
+        """Start-up value: the vendor trusts a recently saved value inside plausible bounds."""
+        if saved is None or elapsed is None or elapsed < 0 or elapsed > OPTIMIZER_RESTORE_MAX_SECONDS:
+            return target
+        if elapsed < OPTIMIZER_RESTORE_MIN_SECONDS:
+            return saved
+        upper = min(100, saved + int(elapsed * OPTIMIZER_RISE_PER_SECOND))
+        lower = max(0, saved - int(elapsed * OPTIMIZER_FALL_PER_SECOND))
+        if target > upper:
+            return upper
+        if target < lower:
+            return lower
+        return saved
+
+    def update(self, reading, now, saved=None):
+        """Take one valid report (raw %, charging flag, mV); return the value to show."""
+        raw, charging, voltage_mv = reading
+        old_charging = self.charging
+        self.raw, self.charging, self.voltage = raw, charging, voltage_mv
+        self.target = raw if voltage_mv <= 0 else battery_level_from_voltage(self.table, voltage_mv, charging)
+        if self.shown is None:
+            saved_percent, elapsed = saved if saved else (None, None)
+            self.shown = self.restored_level(saved_percent, elapsed, self.target)
+        if not self.armed:
+            self.armed, self.last_tick, self.interval = True, now, 0.0
+        changed = False
+        if raw == 0:
+            self.shown, changed = 0, True
+        elif raw <= 15 and self.shown > 15:
+            self.shown, changed = 15, True
+        if (charging != old_charging or changed) and self.armed:
+            self.last_tick = now                      # the vendor restarts the countdown
+        if raw >= 100 and self.shown < 100:
+            self.armed, self.last_tick, self.interval = True, now, OPTIMIZER_FULL_TICK_SECONDS
+        return self.shown
+
+    def lost(self):
+        """The receiver gave no answer: the vendor stops the timer until the next report."""
+        self.armed = False
+
+    def due_in(self, now):
+        """Seconds until the next tick, or None while the timer is stopped."""
+        if not self.armed:
+            return None
+        return max(0.0, self.last_tick + self.interval - now)
+
+    def tick(self, now):
+        """Run the timer function when it is due; return True when the shown value changed."""
+        if not self.armed or self.shown is None or now < self.last_tick + self.interval:
+            return False
+        before = self.shown
+        shown = self.shown
+        next_interval = OPTIMIZER_STEP_SECONDS
+        self.armed = False
+        if self.charging != 0:
+            if self.target >= 95 and shown >= 85:
+                next_interval = OPTIMIZER_SLOW_SECONDS
+                if shown < 99:
+                    shown += 1
+            elif self.target - shown > 10:
+                shown += 1
+            if self.raw >= 100:
+                self.full_ticks += 1
+                if self.full_ticks > 9:
+                    shown = 100
+                    self.full_ticks = 0
+                elif shown < 100:
+                    # keep counting at 100 ms without publishing anything
+                    self.shown = shown
+                    self.armed, self.last_tick, self.interval = True, now, OPTIMIZER_FULL_TICK_SECONDS
+                    return shown != before
+            else:
+                self.full_ticks = 0
+        else:
+            if shown > self.target:
+                if self.raw == 0:
+                    shown = 0
+                else:
+                    if shown != 0:
+                        shown -= 1
+                    if self.raw <= 15 and shown > 15:
+                        shown = 15
+            self.full_ticks = 0
+        self.shown = min(shown, 100)
+        self.armed, self.last_tick, self.interval = True, now, next_interval
+        return self.shown != before
+
+
+def load_shown_battery(path=None, wall=None):
+    """(percentage, seconds since it was saved) from the last run, or None."""
+    path = BATTERY_SHOWN_FILE if path is None else path
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        percent, stamp = int(data["percent"]), float(data["time"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    wall = time.time() if wall is None else wall
+    if not 0 <= percent <= 100:
+        return None
+    return percent, int(wall - stamp)
+
+
+def save_shown_battery(percent, wall=None, path=None):
+    """Remember the shown percentage; a failing disk never disturbs the watcher."""
+    path = BATTERY_SHOWN_FILE if path is None else path
+    wall = time.time() if wall is None else wall
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"percent": int(percent), "time": wall}), encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def remember_shown_battery(optimizer, memo, wall=None, path=None):
+    """Save the shown percentage when it changed since the last save."""
+    if optimizer.shown is None or memo.get("saved") == optimizer.shown:
+        return False
+    if save_shown_battery(optimizer.shown, wall=wall, path=path):
+        memo["saved"] = optimizer.shown
+        return True
+    return False
+
+
+def apply_battery_state(state, reading, optimizer=None, now=None, saved=None):
+    """Publish a battery report. With an optimizer the shown percentage is the vendor's smoothed one."""
+    if reading is None:
+        if optimizer is not None:
+            optimizer.lost()
+        return
+    percentage, charging, voltage_mv = reading
+    if optimizer is not None:
+        now = time.monotonic() if now is None else now
+        percentage = optimizer.update(reading, now, saved=saved)
+    state["pct"] = str(percentage)
+    state["charging"] = str(charging)
+    state["voltage"] = str(voltage_mv)
+
+
+def battery_poll_delay(state, answered, misses):
+    """Seconds until the next battery query.
+
+    answered: the last query got a valid report; misses: consecutive queries without one
+    (including the last). Charging is polled faster, a missing answer is retried quickly.
+    """
+    if not answered:
+        return BATTERY_RETRY_SECONDS if misses < BATTERY_RETRY_LIMIT else BATTERY_POLL_SECONDS
+    if str(state.get("charging", "-")) == "1":
+        return BATTERY_POLL_CHARGING_SECONDS
+    return BATTERY_POLL_SECONDS
+
+
+def settings_retry_delay(failures):
+    """Seconds until the next attempt to read settings that are still unknown."""
+    if failures < SETTINGS_RETRY_FAST_ATTEMPTS:
+        return SETTINGS_RETRY_SECONDS
+    return SETTINGS_RETRY_SLOW_SECONDS
+
+
+def battery_log_line(reading, stamp, shown=None):
+    """One log line: `YYYY-MM-DD HH:MM:SS pct=60 charging=1 mV=4100 shown=62` or `... no-answer`.
+
+    pct is what the receiver reported; shown (v2.5.1) is what the widget displays after the
+    vendor's smoothing.
+    """
+    if reading is None:
+        return f"{stamp} no-answer"
+    percentage, charging, voltage_mv = reading
+    line = f"{stamp} pct={percentage} charging={charging} mV={voltage_mv}"
+    return line if shown is None else f"{line} shown={shown}"
+
+
+def log_battery_sample(reading, memo, now=None, wall=None, path=None, shown=None):
+    """Record what the receiver reported, so a charging problem can be diagnosed from facts.
+
+    A line is written when the percentage or the charging flag changes, when the voltage moved
+    by BATTERY_LOG_MV_STEP, when an answer goes missing or returns, and otherwise at most once
+    per BATTERY_LOG_HEARTBEAT seconds. memo is a dict owned by the caller. A failing disk never
+    disturbs the watcher. Returns True when a line was written.
+    """
+    now = time.monotonic() if now is None else now
+    path = BATTERY_LOG if path is None else path
+    key = None if reading is None else (reading[0], reading[1])
+    last = memo.get("reading")
+    due = (
+        "key" not in memo
+        or memo["key"] != key
+        or now - memo.get("time", 0.0) >= BATTERY_LOG_HEARTBEAT
+        or (reading is not None and last is not None
+            and abs(reading[2] - last[2]) >= BATTERY_LOG_MV_STEP)
+    )
+    if not due:
+        return False
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(wall))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(battery_log_line(reading, stamp, shown) + "\n")
+        if path.stat().st_size > BATTERY_LOG_MAX_BYTES:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            path.write_text("\n".join(lines[-BATTERY_LOG_KEEP:]) + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    memo["key"] = key
+    memo["time"] = now
+    if reading is not None:
+        memo["reading"] = reading
+    return True
+
+
+def log_battery_note(text, wall=None, path=None):
+    """Add a free-form marker (for example a USB add/remove event) to the battery log."""
+    path = BATTERY_LOG if path is None else path
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(wall))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(f"{stamp} event={text}\n")
+    except OSError:
+        return False
+    return True
+
+
+def battery_log_command():
+    """`gravastar-battery --battery-log`: print the recorded history."""
+    try:
+        text = BATTERY_LOG.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        text = ""
+    if not text:
+        print(tr("No battery log yet. It fills in while the monitor service runs."))
+        return 1
+    print(text)
+    return 0
+
+
+def open_uevent_monitor():
+    """Subscribe to Linux kernel device-change notifications.
+
+    This mirrors the vendor SDK's StartUsbChanged/StopUsbChanged lifecycle:
+    uevents report HID device add/remove events. HID input data is delivered
+    separately through the hidraw descriptor.
+    """
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_KOBJECT_UEVENT)
+    try:
+        sock.bind((os.getpid(), UEVENT_GROUP))
+        sock.setblocking(False)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def decode_uevent(raw):
+    """Decode a NUL-separated kernel uevent into a key/value map."""
+    fields = raw.decode("utf-8", errors="replace").strip("\x00").split("\x00")
+    event = {}
+    if fields and "@" in fields[0]:
+        action, devpath = fields[0].split("@", 1)
+        event["ACTION"] = action
+        event["DEVPATH"] = devpath
+    for field in fields[1:] if fields and "@" in fields[0] else fields:
+        if "=" in field:
+            key, value = field.split("=", 1)
+            event[key] = value
+    return event
+
+
+def is_receiver_hotplug_event(event, path, pid):
+    """Return true only for add/remove events belonging to this receiver HID."""
+    if event.get("SUBSYSTEM") != "hidraw":
+        return False
+    if event.get("ACTION") not in ("add", "remove"):
+        return False
+
+    devname = event.get("DEVNAME", "").rsplit("/", 1)[-1]
+    if devname == path.name:
+        return True
+
+    # Some remove uevents omit DEVNAME, but retain the exact hidraw child path.
+    devpath = event.get("DEVPATH", "").lower()
+    hid_token = f"0003:{VID}:{pid}".lower()
+    return hid_token in devpath and f"/hidraw/{path.name}".lower() in devpath
+
+
+def drain_uevents(sock, path, pid):
+    """Drain queued uevents; return the first matching receiver event."""
+    while True:
+        try:
+            raw = sock.recv(16384)
+        except BlockingIOError:
+            return None
+        except OSError:
+            return None
+        event = decode_uevent(raw)
+        if is_receiver_hotplug_event(event, path, pid):
+            return event
+
+
+class DpiRefresher:
+    """When the watcher asks the mouse for its DPI again (v2.5.2).
+
+    An 08 0A event is answered immediately by handle_hid_data_report. This object adds the
+    safety net: rechecks shortly after the last event (a quick burst of presses, or an event that
+    was eaten by another command's wait) and a slow periodic read for everything else.
+    """
+
+    def __init__(self, now):
+        self.recheck_at = None
+        self.rechecks_left = 0
+        self.next_poll = now + DPI_POLL_SECONDS
+
+    def event(self, now):
+        """A DPI event arrived: (re)start the follow-up reads."""
+        self.recheck_at = now + DPI_RECHECK_SECONDS
+        self.rechecks_left = DPI_RECHECKS
+
+    def read_done(self, now):
+        """The register was just read: the periodic read can wait a full period again."""
+        self.next_poll = now + DPI_POLL_SECONDS
+
+    def due_in(self, now):
+        """Seconds until the next read is due (0 when overdue)."""
+        due = self.next_poll if self.recheck_at is None else min(self.next_poll, self.recheck_at)
+        return max(0.0, due - now)
+
+    def take_due(self, now):
+        """True when a read is due now; moves the schedule on."""
+        if self.recheck_at is not None and now >= self.recheck_at:
+            self.rechecks_left -= 1
+            self.recheck_at = now + DPI_RECHECK_SECONDS if self.rechecks_left > 0 else None
+            self.read_done(now)
+            return True
+        if now >= self.next_poll:
+            self.read_done(now)
+            return True
+        return False
+
+
+def refresh_dpi(fd, state, mid, attempts=2, force_write=False):
+    """Read the DPI register into `state`; True when the mouse answered.
+
+    The cache file is rewritten when the value changed (or always with force_write).
+    """
+    reading = None
+    for _ in range(max(1, attempts)):
+        reading = read_current_dpi(fd, mid, fast=True, flush=False)
+        if reading is not None:
+            break
+    if reading is None:
+        return False
+    old_dpi = state.get("dpi", "-")
+    apply_dpi_state(state, reading)
+    new_dpi = state.get("dpi", "-")
+    if new_dpi != old_dpi:
+        print(f"HID DPI event: {old_dpi} -> {new_dpi} DPI", flush=True)
+    if force_write or new_dpi != old_dpi:
+        write_state(state)
+    return True
+
+
+def handle_hid_data_report(report, state, fd, mid, last_event_time, refresher=None):
+    """Linux hidraw equivalent of the vendor Worker::onUsbDataReceived slot.
+
+    A valid unsolicited 08 0A report triggers a read of the current DPI register (0x0004), at once
+    and with one retry. The new value is never guessed from the event payload. Follow-up reads
+    (see DpiRefresher) are scheduled for every event, also for the ones the debounce skips.
+    """
+    if (len(report) < REPORT_SIZE
+            or report[0] != 0x08
+            or report[1] != DPI_EVENT_ID
+            or not checksum_ok(report)):
+        return last_event_time
+
+    event_time = time.monotonic()
+    if refresher is not None:
+        refresher.event(event_time)
+    if event_time - last_event_time < EVENT_DEBOUNCE_SECONDS:
+        return last_event_time
+
+    last_event_time = event_time
+    refresh_dpi(fd, state, mid, attempts=2, force_write=True)
+    if refresher is not None:
+        refresher.read_done(time.monotonic())
+    return last_event_time
+
+
+def watch_one_receiver(path, pid, state):
+    """Watch asynchronous HID reports and receiver hotplug events.
+
+    DPI is read right after unsolicited HID 08 0A reports (plus follow-up reads and a slow safety
+    read, see DpiRefresher); battery remains on a low-rate refresh. Linux uevents trigger immediate
+    receiver rediscovery.
+    """
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    uevent_sock = None
+    control_server = None
+    try:
+        identity = identify_mouse(fd, fast=False)
+        if identity is None:
+            return False
+        cid, mid = identity
+        update_identity_state(state, mid, pid)
+        apply_dpi_state(state, read_current_dpi(fd, mid, fast=False))
+        if mid in SUPPORTED_MIDS:
+            get_setting_values(fd, state, fast=True)
+            get_light_settings(fd, state, fast=True)
+        battery_log_memo = {}
+        battery_misses = 0
+        # The shown percentage is the vendor's smoothed one (v2.5.1), not the raw report.
+        optimizer = BatteryOptimizer.for_mid(mid)
+        shown_memo = {}
+        try:
+            first_reading = read_battery(fd, fast=False)
+            apply_battery_state(state, first_reading, optimizer, time.monotonic(),
+                                saved=load_shown_battery())
+        except Exception:
+            # A sleeping mouse may not supply battery telemetry. Keep the last
+            # valid state; asynchronous DPI monitoring stays active.
+            first_reading = None
+            battery_misses = 1
+        log_battery_sample(first_reading, battery_log_memo, shown=optimizer.shown)
+        remember_shown_battery(optimizer, shown_memo)
+        write_state(state)
+
+        try:
+            uevent_sock = open_uevent_monitor()
+            print(f"Hotplug monitor active for {path.name} (PID {pid})", flush=True)
+        except OSError as exc:
+            # The HID event path still works if kernel uevent subscription is
+            # restricted by the system. The outer loop remains a fallback.
+            print(f"Hotplug monitor unavailable; HID listening continues: {exc}", file=sys.stderr, flush=True)
+
+        # A private Unix socket bridges QML to this process. The watcher keeps
+        # exclusive ownership of hidraw, so Plasma never races its HID reads.
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            CONTROL_SOCKET.unlink()
+        except FileNotFoundError:
+            pass
+        control_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        control_server.bind(str(CONTROL_SOCKET))
+        os.chmod(CONTROL_SOCKET, 0o600)
+        control_server.listen(4)
+        control_server.setblocking(False)
+
+        next_battery_poll = time.monotonic() + battery_poll_delay(
+            state, first_reading is not None, battery_misses
+        )
+        settings_failures = 0
+        next_settings_retry = time.monotonic() + SETTINGS_RETRY_SECONDS
+        last_event_time = 0.0
+        dpi_refresher = DpiRefresher(time.monotonic())
+
+        while True:
+            now = time.monotonic()
+            timeout = max(0.0, min(1.0, next_battery_poll - now))
+            timeout = min(timeout, dpi_refresher.due_in(now))
+            tick_due = optimizer.due_in(now)
+            if tick_due is not None:
+                timeout = min(timeout, tick_due)
+            read_fds = [fd, control_server]
+            if uevent_sock is not None:
+                read_fds.append(uevent_sock)
+            ready, _, _ = select.select(read_fds, [], [], timeout)
+
+            if control_server in ready:
+                handle_control_connection(control_server, fd, state, mid)
+
+            if uevent_sock is not None and uevent_sock in ready:
+                hotplug = drain_uevents(uevent_sock, path, pid)
+                if hotplug is not None:
+                    action = hotplug.get("ACTION", "change")
+                    log_battery_note(f"usb-{action}")
+                    print(f"USB event {action}: {path.name}; rediscovering", flush=True)
+                    return True
+
+            if fd in ready:
+                try:
+                    report = os.read(fd, 64)
+                except BlockingIOError:
+                    report = b""
+                if not report:
+                    raise OSError("HID receiver was disconnected")
+                last_event_time = handle_hid_data_report(
+                    report, state, fd, mid, last_event_time, dpi_refresher
+                )
+
+            if dpi_refresher.take_due(time.monotonic()):
+                # follow-up read after a DPI event, or the slow safety read
+                refresh_dpi(fd, state, mid, attempts=1)
+
+            now = time.monotonic()
+            if now >= next_battery_poll:
+                reading = None
+                try:
+                    reading = read_battery(fd, fast=True, flush=False)
+                    apply_battery_state(state, reading, optimizer, now)
+                    write_state(state)
+                except Exception:
+                    # Keep the last known battery state during mouse sleep.
+                    reading = None
+                if reading is None:
+                    optimizer.lost()
+                battery_misses = 0 if reading is not None else battery_misses + 1
+                log_battery_sample(reading, battery_log_memo, shown=optimizer.shown)
+                remember_shown_battery(optimizer, shown_memo)
+                next_battery_poll = time.monotonic() + battery_poll_delay(
+                    state, reading is not None, battery_misses
+                )
+            if optimizer.tick(time.monotonic()):
+                # the vendor timer moved the shown percentage by a point
+                if state.get("pct", "-").isdigit():
+                    state["pct"] = str(optimizer.shown)
+                    write_state(state)
+                remember_shown_battery(optimizer, shown_memo)
+            if (mid in SUPPORTED_MIDS and time.monotonic() >= next_settings_retry
+                    and any(state.get(key, "-") == "-" for key in SETTING_READ_KEYS)):
+                # The mouse was asleep when the service started: fill in the
+                # settings (sensor, performance, lighting) as soon as it answers.
+                try:
+                    get_setting_values(fd, state, fast=True, keep_known=True)
+                    get_light_settings(fd, state, fast=True)
+                    write_state(state)
+                except OSError:
+                    pass
+                if any(state.get(key, "-") == "-" for key in SETTING_READ_KEYS):
+                    settings_failures += 1
+                else:
+                    settings_failures = 0
+                next_settings_retry = time.monotonic() + settings_retry_delay(settings_failures)
+    finally:
+        if uevent_sock is not None:
+            uevent_sock.close()
+        if control_server is not None:
+            control_server.close()
+        try:
+            CONTROL_SOCKET.unlink()
+        except FileNotFoundError:
+            pass
+        os.close(fd)
+
+
+def watch_main():
+    """Long-running monitor used by a per-user systemd service."""
+    lock_fd = acquire_lock(blocking=True)
+    state = initial_state()
+    try:
+        while True:
+            found_receiver = False
+            changed = False
+            for path, pid in receiver_nodes():
+                found_receiver = True
+                try:
+                    changed = bool(watch_one_receiver(path, pid, state))
+                except PermissionError:
+                    print(f"No access to {path}", file=sys.stderr)
+                except OSError as exc:
+                    print(f"Monitor HID: {exc}", file=sys.stderr)
+                except Exception as exc:
+                    print(f"Monitor GravaStar: {exc}", file=sys.stderr)
+                # On disconnect, hotplug callback or transient error, rediscover.
+                break
+            if not found_receiver:
+                state["pct"] = "NA"
+                state["charging"] = "NA"
+                state["voltage"] = 0
+                state["dpi"] = "-"
+                state["dpi_index"] = "-"
+                state["report_rate"] = "-"
+                state["motion_sync"] = "-"
+                state["angle_snapping"] = "-"
+                state["ripple"] = "-"
+                for key in SETTING_READ_KEYS:
+                    state[key] = "-"
+                for key in LIGHT_FIELDS:
+                    state[key] = "-"
+                state["mid"] = "-"
+                state["pid"] = "-"
+                write_state(state)
+            time.sleep(0.2 if changed else 2.0)
+    finally:
+        os.close(lock_fd)
+
+
+def run_once():
+    """One-shot compatibility command; uses the cache if the watcher owns HID."""
+    lock_fd = acquire_lock(blocking=False)
+    if lock_fd is None:
+        return read_cached_state()
+
+    last_error = "No compatible GravaStar receiver/mouse found"
+    try:
+        for path, pid in receiver_nodes():
+            fd = None
+            try:
+                fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+                identity = identify_mouse(fd, fast=False)
+                if identity is None:
+                    last_error = f"{path.name}: the receiver did not confirm a supported CID/MID"
+                    continue
+
+                cid, mid = identity
+                dpi_reading = read_current_dpi(fd, mid, fast=False)
+                battery_reading = read_battery(fd, fast=False)
+                state = initial_state()
+                update_identity_state(state, mid, pid)
+                apply_dpi_state(state, dpi_reading)
+                apply_battery_state(state, battery_reading)
+                print(state_line(state))
+                return 0
+            except PermissionError:
+                last_error = f"No access to {path}; check the udev rules"
+            except OSError as exc:
+                last_error = f"Cannot read {path}: {exc}"
+            except Exception as exc:
+                last_error = str(exc)
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        print(f"GravaStar battery: {last_error}", file=sys.stderr)
+        print("ERR no-compatible-mouse")
+        return 1
+    finally:
+        os.close(lock_fd)
+
+
+# ---------------------------------------------------------------------------
+# Translation catalog: English source text -> translation. Placeholders ({name}) must match
+# the English text; tests/test_i18n.py checks that every tr()/N_() string has an entry.
+# ---------------------------------------------------------------------------
+TRANSLATIONS = {
+    "pl": {
+        "Light-off delay: {time}": "Czas wygaszenia: {time}",
+        "Peak Performance time {time}": "Czas szczytowej wydajności {time}",
+        "Debounce {value}": "Eliminacja drgań {value}",
+        "{setting}: {state}": "{setting}: {state}",
+        "Motion Sync": "Synchronizacja ruchu",
+        "Straight Line Correction": "Korekcja linii prostej",
+        "Ripple Control": "Wygładzanie ruchu",
+        "Peak Performance": "Szczytowa wydajność",
+        "Shortcut: {keys}": "Skrót: {keys}",
+        "Media key {ident}": "Multimedia {ident}",
+        "LP (low power)": "LP (niski pobór energii)",
+        "HP (high performance)": "HP (wysoka wydajność)",
+        "Invalid FlashDataMap offset": "Nieprawidłowy offset FlashDataMap",
+        "No confirmed selector for offset 0x{field_index:02X}":
+            "Brak potwierdzonego selektora dla offsetu 0x{field_index:02X}",
+        "Invalid selector or setting value": "Nieprawidłowy selektor lub wartość ustawienia",
+        "Incomplete lighting block data": "Brak kompletnych danych bloku podświetlenia",
+        "Lighting block values must be within 0–255":
+            "Wartości bloku podświetlenia muszą mieścić się w zakresie 0–255",
+        "Invalid LED block report size": "Nieprawidłowy rozmiar raportu bloku LED",
+        "no response when reading block 0xA0": "brak odpowiedzi na odczyt bloku 0xA0",
+        "LED block checksum mismatch (A6={a6:02X}, expected {core_checksum:02X})":
+            "niezgodna suma bloku LED (A6={a6:02X}, oczekiwano {core_checksum:02X})",
+        "LED flag checksum mismatch (A8={a8:02X}, expected {enabled_checksum:02X})":
+            "niezgodna suma flagi LED (A8={a8:02X}, oczekiwano {enabled_checksum:02X})",
+        "HIDIOCSFEATURE failed: {detail} (errno {errno})":
+            "HIDIOCSFEATURE nie powiodło się: {detail} (errno {errno})",
+        "block sent, but the read-back failed validation: {error}":
+            "wysłano blok, ale odczyt nie przeszedł walidacji: {error}",
+        "read {key}={actual}, expected {expected}": "odczyt {key}={actual}, oczekiwano {expected}",
+        "LED block confirmed by read-back and checksum":
+            "blok LED potwierdzony odczytem i sumą kontrolną",
+        "cannot read the LED block before writing: {error}":
+            "nie można odczytać bloku LED przed zapisem: {error}",
+        "flag A7 was already set and checksum A8 is valid":
+            "flaga A7 była już ustawiona i checksum A8 jest poprawny",
+        "A7 flag sent, but the LED block failed validation: {error}":
+            "wysłano flagę A7, ale blok LED nie przeszedł walidacji: {error}",
+        "A7 read-back returned {actual}, expected {value}":
+            "odczyt A7 zwrócił {actual}, oczekiwano {value}",
+        "flag A7 confirmed together with checksum A8": "flaga A7 potwierdzona razem z checksum A8",
+        "the value was already set": "wartość była już ustawiona",
+        "confirmed by reading the proper address": "potwierdzono odczytem z właściwego adresu",
+        "sent, but no response when reading the proper address":
+            "wysłano, ale brak odpowiedzi przy odczycie właściwego adresu",
+        "read from address 0x{selector:02X} returned {actual}, expected {value}":
+            "odczyt z adresu 0x{selector:02X} zwrócił {actual}, oczekiwano {value}",
+        "Empty HID Feature report": "Pusty raport HID Feature",
+        "ERR Cannot safely change {status_label}: {error}.":
+            "ERR Nie mogę bezpiecznie zmienić {status_label}: {error}.",
+        "OK {status_label}: the value was already set (0xA0 read-back).":
+            "OK {status_label}: ta wartość była już ustawiona (odczyt 0xA0).",
+        "OK {status_label}: confirmed by the 0xA0 block and checksum.":
+            "OK {status_label}: potwierdzono blokiem 0xA0 i sumą kontrolną.",
+        "ERR RGB colour must be in the format R,G,B, e.g. 255,40,0.":
+            "ERR Kolor RGB musi mieć format R,G,B, np. 255,40,0.",
+        "ERR Each RGB component must be within 0–255.":
+            "ERR Każda składowa RGB musi mieścić się w zakresie 0–255.",
+        "ERR Invalid lighting mode.": "ERR Nieprawidłowy tryb podświetlenia.",
+        "ERR The lighting mode must have an index of 0–6.":
+            "ERR Tryb podświetlenia musi mieć indeks 0–6.",
+        "ERR Turning the lighting off: {detail}.": "ERR Wyłączanie podświetlenia: {detail}.",
+        "OK Lighting turned off — A7 flag confirmed by read-back.":
+            "OK Podświetlenie wyłączone — odczyt flagi A7 potwierdzony.",
+        "lighting mode": "tryb podświetlenia",
+        "ERR Mode {mode} was written, but the A7 flag was not confirmed: {detail}.":
+            "ERR Zapisano tryb {mode}, ale flaga A7 nie została potwierdzona: {detail}.",
+        "Off": "Wyłączone",
+        "Rainbow Moving": "Tęczowy ruch",
+        "Single Color Breathing": "Oddychanie jednym kolorem",
+        "Rainbow Fixed": "Stała tęcza",
+        "Neon": "Neon",
+        "Rainbow Flicker": "Migająca tęcza",
+        "Colorful Fixed": "Kolorowe stałe",
+        "OK Lighting: {mode_name} — A0 block and A7 flag confirmed by read-back.":
+            "OK Podświetlenie: {mode_name} — blok A0 i flaga A7 potwierdzone odczytem.",
+        "ERR Brightness and speed must be 1–10.": "ERR Jasność i szybkość muszą mieć wartość 1–10.",
+        "Brightness": "Jasność",
+        "Speed": "Szybkość",
+        "ERR Invalid lighting value.": "ERR Nieprawidłowa wartość podświetlenia.",
+        "ERR Lights off when moving must be 0 or 1.":
+            "ERR Lights off when moving musi mieć wartość 0 lub 1.",
+        "Lights off when moving": "Wyłączanie światła podczas ruchu",
+        "ERR Unsupported light-off delay.": "ERR Nieobsługiwany czas wygaszania.",
+        "OK {label} — confirmed by reading address 0x{selector:02X}.":
+            "OK {label} — potwierdzono odczytem z adresu 0x{selector:02X}.",
+        "ERR Unsupported lighting setting.": "ERR Nieobsługiwane ustawienie podświetlenia.",
+        "Invalid report rate.": "Nieprawidłowa częstotliwość raportowania.",
+        "Supported report rates: 125, 250, 500, 1000, 2000 and 4000 Hz.":
+            "Obsługiwane częstotliwości raportowania: 125, 250, 500, 1000, 2000 i 4000 Hz.",
+        "A numeric value was expected.": "Oczekiwano wartości liczbowej.",
+        "DPI index outside the range of the mouse profile.": "Indeks DPI poza zakresem profilu myszy.",
+        "LOD must be one of: {values}.": "LOD musi mieć jedną z wartości: {values}.",
+        "LOD (value {value})": "LOD (wartość {value})",
+        "Debounce must be within 0–{debounce_max}.":
+            "Eliminacja drgań musi mieścić się w zakresie 0–{debounce_max}.",
+        "Sensor mode: 0 (LP) or 1 (HP).": "Tryb sensora: 0 (LP) lub 1 (HP).",
+        "Sensor mode {sensor}": "Tryb sensora {sensor}",
+        "Unsupported Peak Performance time.": "Nieobsługiwany czas szczytowej wydajności.",
+        "A value of 0 or 1 was expected.": "Oczekiwano wartości 0 lub 1.",
+        "On": "Włączone",
+        "ERR Saving is not available for this mouse profile (MID {mid}).":
+            "ERR Zapisywanie nie jest dostępne dla tego profilu myszy (MID {mid}).",
+        "ERR Usage: buttons_restore original|last.": "ERR Użyj: buttons_restore original|last.",
+        "ERR Unsupported setting.": "ERR Nieobsługiwane ustawienie.",
+        "OK {display} — the value was already set.": "OK {display} — ta wartość była już ustawiona.",
+        "ERR HIDIOCSFEATURE failed: {detail} (errno {errno}).":
+            "ERR HIDIOCSFEATURE nie powiodło się: {detail} (errno {errno}).",
+        "OK Confirmed: {display}.": "OK Potwierdzono: {display}.",
+        "ERR {display} was sent, but the receiver did not return a read-back confirmation.":
+            "ERR Wysłano {display}, ale odbiornik nie zwrócił potwierdzenia odczytem.",
+        ("ERR {display} was sent, but the read-back returned {actual}; the setting is "
+         "unconfirmed."):
+            ("ERR Wysłano {display}, lecz odczyt zwrócił wartość {actual}; ustawienie "
+             "niepotwierdzone."),
+        "Left": "Lewy",
+        "Right": "Prawy",
+        "Middle": "Środkowy",
+        "Back": "Wstecz",
+        "Forward": "Do przodu",
+        "DPI": "DPI",
+        "Left button": "Lewy przycisk",
+        "Right button": "Prawy przycisk",
+        "Middle button": "Środkowy przycisk",
+        "DPI: next level (loop)": "DPI: kolejny poziom (pętla)",
+        "DPI +": "DPI +",
+        "Scroll left": "Przewijanie w lewo",
+        "Scroll right": "Przewijanie w prawo",
+        "Scroll up": "Przewijanie w górę",
+        "Scroll down": "Przewijanie w dół",
+        "All lighting on/off": "Całe podświetlenie wł./wył.",
+        "DPI indicator on/off": "Wskaźnik DPI wł./wył.",
+        "Logo on/off": "Logo wł./wył.",
+        "LED strip on/off": "Pasek LED wł./wył.",
+        "Play/Pause": "Odtwórz/Pauza",
+        "Next track": "Następny utwór",
+        "Previous track": "Poprzedni utwór",
+        "Stop": "Stop",
+        "Mute": "Wycisz",
+        "Volume +": "Głośność +",
+        "Volume −": "Głośność −",
+        "Media player": "Odtwarzacz multimediów",
+        "Email": "Poczta e-mail",
+        "Calculator": "Kalkulator",
+        "File explorer": "Eksplorator plików",
+        "Browser home": "Strona główna przeglądarki",
+        "Browser: back": "Przeglądarka: wstecz",
+        "Browser: forward": "Przeglądarka: dalej",
+        "Browser: stop": "Przeglądarka: zatrzymaj",
+        "Browser: refresh": "Przeglądarka: odśwież",
+        "Browser: search": "Przeglądarka: szukaj",
+        "Browser: favourites": "Przeglądarka: ulubione",
+        "No data to write": "Brak danych do zapisu",
+        "Address out of range": "Adres poza zakresem",
+        "no read-back after writing": "brak odczytu po zapisie",
+        "HIDIOCSFEATURE failed: {reason} (errno {errno})":
+            "HIDIOCSFEATURE nie powiodło się: {reason} (errno {errno})",
+        "confirmed by reading the mouse memory": "potwierdzono odczytem z pamięci myszy",
+        "the mouse did not respond to the verification read":
+            "mysz nie odpowiedziała przy odczycie kontrolnym",
+        "the verification read differs from the written data":
+            "odczyt kontrolny różni się od zapisanych danych",
+        "Invalid button function": "Nieprawidłowa funkcja przycisku",
+        ("At least one button must remain the left mouse button — otherwise clicking would no "
+         "longer be possible. Change rejected."):
+            ("Co najmniej jeden przycisk musi zostać lewym przyciskiem myszy — inaczej nie dałoby "
+             "się już klikać. Zmiana odrzucona."),
+        "Empty shortcut item": "Pusty element skrótu",
+        "The modifier {name} is available only in macros":
+            "Modyfikator {name} jest dostępny tylko w makrach",
+        "Unknown key “{token}”": "Nieznany klawisz „{token}”",
+        "Enter a key or a shortcut": "Podaj klawisz lub skrót",
+        "The + sign separates keys; use the name KP_PLUS or EQUALS":
+            "Znak + oddziela klawisze; użyj nazwy KP_PLUS lub EQUALS",
+        "The same key was given twice": "Ten sam klawisz podano dwa razy",
+        "A shortcut can have at most {shortcut_max_items} keys (including modifiers)":
+            "Skrót może mieć najwyżej {shortcut_max_items} klawisze (razem z modyfikatorami)",
+        "Unknown mouse button": "Nieznany przycisk myszy",
+        "Unknown DPI action": "Nieznana akcja DPI",
+        "Unknown scroll direction": "Nieznany kierunek przewijania",
+        "Fire key: format fire:REPEATS:INTERVAL": "Fire key: format fire:POWTÓRZENIA:ODSTĘP",
+        "Fire key: repeats 0–{fire_max_times}": "Fire key: powtórzenia 0–{fire_max_times}",
+        "Fire key: interval {fire_min_interval}–{fire_max_interval} ms":
+            "Fire key: odstęp {fire_min_interval}–{fire_max_interval} ms",
+        "Unknown media key": "Nieznany klawisz multimedialny",
+        "Unknown lighting switch": "Nieznany przełącznik podświetlenia",
+        "Unsupported button function type": "Nieobsługiwany rodzaj funkcji przycisku",
+        "Disabled": "Wyłączony",
+        "Mouse button (mask {p1})": "Przycisk myszy (maska {p1})",
+        "DPI switching ({p1})": "Przełączanie DPI ({p1})",
+        "Scrolling ({p1})": "Przewijanie ({p1})",
+        "Fire key: {p1} rep., interval {p2} ms": "Fire key: {p1} powt., odstęp {p2} ms",
+        "Keyboard shortcut (unreadable)": "Skrót klawiszowy (nieodczytany)",
+        "Macro (repeats: {p2})": "Makro (powtórzenia: {p2})",
+        "Report rate switching": "Przełączanie częstotliwości raportowania",
+        "Lighting ({p1})": "Podświetlenie ({p1})",
+        "Profile switching": "Przełączanie profilu",
+        "DPI lock (set in the manufacturer's software)":
+            "Blokada DPI (ustawiona w programie producenta)",
+        "Unknown function ({ftype}, {p1}, {p2})": "Nieznana funkcja ({ftype}, {p1}, {p2})",
+        "Unknown mouse button “{token}” (left, right, middle, back, forward)":
+            "Nieznany przycisk myszy „{token}” (left, right, middle, back, forward)",
+        "“up” without a preceding “down” for this key":
+            "„up” bez wcześniejszego „down” tego klawisza",
+        "“mup” without a preceding “mdown” for this button":
+            "„mup” bez wcześniejszego „mdown” tego przycisku",
+        "No text to type": "Brak tekstu do wpisania",
+        "The character “{char}” is not supported by the type command":
+            "Znak „{char}” nie jest obsługiwany w poleceniu type",
+        "“delay” must follow an action": "„delay” musi następować po jakiejś akcji",
+        "“delay” requires a number of milliseconds": "„delay” wymaga liczby milisekund",
+        "The delay must be within 0–{macro_max_delay_ms} ms":
+            "Opóźnienie musi mieścić się w 0–{macro_max_delay_ms} ms",
+        "“raw” requires three bytes: raw 0x81 0x04 0x00":
+            "„raw” wymaga trzech bajtów: raw 0x81 0x04 0x00",
+        "Unknown command “{command}”": "Nieznane polecenie „{command}”",
+        "line {number}: {exc}": "linia {number}: {exc}",
+        ("line {number}: a macro can have at most {macro_max_events} events (a press and a "
+         "release are separate events)"):
+            ("linia {number}: makro może mieć najwyżej {macro_max_events} zdarzeń (naciśnięcie i "
+             "puszczenie to osobne zdarzenia)"),
+        "a macro can have at most {macro_max_events} events":
+            "makro może mieć najwyżej {macro_max_events} zdarzeń",
+        "The macro is empty — add at least one action":
+            "Makro jest puste — dodaj przynajmniej jedną akcję",
+        "Invalid number of macro events": "Nieprawidłowa liczba zdarzeń makra",
+        "a backup from this session already exists": "kopia zapasowa z tej sesji już istnieje",
+        "cannot read the button table for the backup":
+            "nie można odczytać tabeli przycisków do kopii zapasowej",
+        "cannot write the backup: {exc}": "nie można zapisać kopii zapasowej: {exc}",
+        "backup saved": "kopia zapasowa zapisana",
+        "Invalid button number": "Nieprawidłowy numer przycisku",
+        "The button number must be within 0–5": "Numer przycisku musi mieścić się w 0–5",
+        "ERR Cannot read the current buttons — change halted.":
+            "ERR Nie mogę odczytać aktualnych przycisków — zmiana wstrzymana.",
+        "ERR Change halted: {detail}.": "ERR Zmiana wstrzymana: {detail}.",
+        "ERR {label}: writing the shortcut failed: {detail}.":
+            "ERR {label}: zapis skrótu nie powiódł się: {detail}.",
+        "ERR Invalid macro data: {exc}.": "ERR Nieprawidłowe dane makra: {exc}.",
+        "ERR The repeat count must be within 1–{macro_max_repeat}.":
+            "ERR Liczba powtórzeń musi mieścić się w 1–{macro_max_repeat}.",
+        "ERR Macro script: {exc}.": "ERR Skrypt makra: {exc}.",
+        "ERR {label}: writing the macro failed: {detail}.":
+            "ERR {label}: zapis makra nie powiódł się: {detail}.",
+        "ERR {label}: the macro was written, but assigning it to the button failed: {detail}.":
+            "ERR {label}: makro zapisane, ale przypisanie do przycisku nie: {detail}.",
+        "OK {label}: macro “{name}” ({count} events, repeats {repeat}) — {detail}.":
+            "OK {label}: makro „{name}” ({count} zdarzeń, powtórzenia {repeat}) — {detail}.",
+        "ERR Restoring the factory button settings ({button}): {detail}.":
+            "ERR Przywracanie ustawień fabrycznych przycisków ({button}): {detail}.",
+        "OK The factory functions of all buttons were restored — confirmed by read-back.":
+            "OK Przywrócono fabryczne funkcje wszystkich przycisków — potwierdzono odczytem.",
+        "corrupted button table": "uszkodzona tabela przycisków",
+        "ERR Cannot load the backup ({name}): {exc}.":
+            "ERR Nie można wczytać kopii zapasowej ({name}): {exc}.",
+        "ERR Restoring shortcut {index}: {detail}.": "ERR Przywracanie skrótu {index}: {detail}.",
+        "ERR Restoring macro {index}: {detail}.": "ERR Przywracanie makra {index}: {detail}.",
+        "ERR Restoring button {index}: {detail}.": "ERR Przywracanie przycisku {index}: {detail}.",
+        "OK Buttons restored from the backup “{name}” ({created}).":
+            "OK Przywrócono przyciski z kopii „{name}” ({created}).",
+        "ERR Enter a macro name.": "ERR Podaj nazwę makra.",
+        "OK Macro “{name}” saved in the library.": "OK Zapisano makro „{name}” w bibliotece.",
+        "OK Macro “{name}” deleted from the library.": "OK Usunięto makro „{name}” z biblioteki.",
+        "OK {count} events out of {macro_max_events}": "OK {count} zdarzeń z {macro_max_events}",
+        "ERR Invalid use of the macro command.": "ERR Nieprawidłowe użycie polecenia makr.",
+        "ERR Buttons are not available for this mouse profile (MID {mid}).":
+            "ERR Przyciski nie są dostępne dla tego profilu myszy (MID {mid}).",
+        "ERR Cannot read the buttons — the mouse did not respond.":
+            "ERR Nie mogę odczytać przycisków — mysz nie odpowiedziała.",
+        "ERR Invalid request.": "ERR Nieprawidłowe żądanie.",
+        "ERR No response from the HID monitor.": "ERR Brak odpowiedzi monitora HID.",
+        "No battery log yet. It fills in while the monitor service runs.":
+            "Dziennika baterii jeszcze nie ma. Zapełnia się, gdy działa usługa monitora.",
+        "ERR The settings monitor is unavailable: {exc}":
+            "ERR Monitor ustawień jest niedostępny: {exc}",
+        "Battery: {pct}%": "Bateria: {pct}%",
+        "DPI: {dpi}": "DPI: {dpi}",
+        "charging": "ładowanie",
+        "Not connected": "Brak połączenia",
+        "ERR Usage: gravastar-battery --set NAME VALUE":
+            "ERR Użycie: gravastar-battery --set NAZWA WARTOŚĆ",
+        "ERR Usage: gravastar-battery --set-language {codes}":
+            "ERR Użycie: gravastar-battery --set-language {codes}",
+    },
+}
+
+
+def language_command(argv):
+    """CLI: --language | --set-language CODE."""
+    if argv[0] == "--language":
+        print(read_language())
+        return 0
+    if len(argv) == 2 and argv[1] in dict(LANGUAGES):
+        try:
+            write_language(argv[1])
+        except OSError as exc:
+            print(f"ERR {exc}")
+            return 1
+        print("OK " + argv[1])
+        return 0
+    print(tr("ERR Usage: gravastar-battery --set-language {codes}",
+             codes="|".join(code for code, _name in LANGUAGES)))
+    return 2
+
+
+# ---------------------------------------------------------------------------
+# Own pictures of the mouse (v2.7.0).
+#
+# The widget and the settings app show a drawing of the mouse. Whoever prefers a picture of the
+# own mouse puts it into ~/.config/gravastar-battery/pictures/ and `--pictures [MID]` tells the
+# front-ends which files to use. Nothing is copied or sent anywhere; the files stay where they are.
+#
+#   mouse-01.png, mouse.png       the small picture in the popup (png, jpg, jpeg or webp)
+#   buttons-01.png, buttons.png   the picture on the Buttons page (falls back to the mouse picture)
+#   points.json                   the six buttons: {"default": [[x, y] * 6], "01": [[x, y] * 6]}
+#                                 x and y are fractions of the picture, 0 = left / top, 1 = right / bottom,
+#                                 in slot order Left, Right, Middle, Back, Forward, DPI
+#
+# "-01" is the MID of the model (01 M1, 02 M2, 03 X PRO, 04 X, 05 X AIR); the file with the MID
+# wins over the one without. The Buttons page takes a picture of yours only together with its six
+# points, so that the numbered tags always sit on the buttons; without points it keeps the drawing.
+# ---------------------------------------------------------------------------
+PICTURE_DIR = CONFIG_DIR / "pictures"
+PICTURE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+PICTURE_POINTS_FILE = "points.json"
+PICTURE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def picture_mid(mid):
+    """MID as used in file names: 1-8 ASCII letters or digits, lower case; anything else means none."""
+    text = str(mid or "").strip().lower()
+    return text if 1 <= len(text) <= 8 and text.isascii() and text.isalnum() else ""
+
+
+def find_picture(folder, names):
+    """First existing picture among `names` (without extension), or None."""
+    for name in names:
+        for extension in PICTURE_EXTENSIONS:
+            path = folder / (name + extension)
+            try:
+                if path.is_file() and 0 < path.stat().st_size <= PICTURE_MAX_BYTES:
+                    return path
+            except OSError:
+                continue
+    return None
+
+
+def picture_points(value):
+    """Six [x, y] fractions in 0..1, or [] when `value` is anything else."""
+    if not isinstance(value, list) or len(value) != BUTTON_COUNT:
+        return []
+    points = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return []
+        pair = []
+        for number in item:
+            if isinstance(number, bool) or not isinstance(number, (int, float)):
+                return []
+            if not 0.0 <= number <= 1.0:          # also rejects NaN
+                return []
+            pair.append(round(float(number), 4))
+        points.append(pair)
+    return points
+
+
+def read_picture_points(folder, mid):
+    """Button points for `mid` (its own entry, else "default") from points.json, or []."""
+    try:
+        data = json.loads((folder / PICTURE_POINTS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    for key in (mid, "default"):
+        if key and key in data:
+            return picture_points(data[key])          # the first entry present decides
+    return []
+
+
+def custom_pictures(mid="", folder=None):
+    """The pictures the front-ends should use: file URLs (or "") and the button points."""
+    folder = Path(folder) if folder is not None else PICTURE_DIR
+    mid = picture_mid(mid)
+    names = [name for name in (f"%s-{mid}" if mid else "", "%s") if name]
+    mouse = find_picture(folder, [name % "mouse" for name in names])
+    buttons = find_picture(folder, [name % "buttons" for name in names]
+                           + [name % "mouse" for name in names])
+    points = read_picture_points(folder, mid) if buttons else []
+    if not points:
+        buttons = None
+    return {
+        "dir": str(folder),
+        "mouse": mouse.absolute().as_uri() if mouse else "",
+        "buttons": buttons.absolute().as_uri() if buttons else "",
+        "points": points,
+    }
+
+
+def pictures_command(argv):
+    """CLI: --pictures [MID] prints the own pictures as one JSON line (nothing else is touched)."""
+    print(json_dump(custom_pictures(argv[1] if len(argv) > 1 else "")))
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("--language", "--set-language"):
+        return language_command(argv)
+    if argv and argv[0] == "--pictures":
+        return pictures_command(argv)
+    if argv and argv[0] == "--set":
+        if len(argv) != 3:
+            print(tr("ERR Usage: gravastar-battery --set NAME VALUE"))
+            return 2
+        return send_control_request(argv[1], argv[2])
+    if argv and argv[0] == "--buttons":
+        return send_control_line("get buttons")
+    if argv and argv[0] == "--version":
+        print(f"gravastar-battery {VERSION} (api {API_VERSION})")
+        return 0
+    if argv and argv[0] == "--battery-log":
+        return battery_log_command()
+    if argv and argv[0] == "--api":
+        print(json_dump(api_info()))
+        return 0
+    if argv and argv[0] in ("--macro-lib", "--macro-lib-save", "--macro-lib-delete", "--macro-check"):
+        return macro_library_command(argv)
+    args = set(argv)
+    if "--json" in args:
+        return read_cached_json()
+    if "--waybar" in args:
+        return read_cached_waybar()
+    if "--text" in args:
+        return read_cached_text_line()
+    if "--cached" in args:
+        return read_cached_state()
+    if "--watch" in args:
+        return watch_main()
+    return run_once()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

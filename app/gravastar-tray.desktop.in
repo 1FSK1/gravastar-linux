@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=GravaStar — Tray icon
+Name[pl]=GravaStar — Ikona w zasobniku
+GenericName=Mouse battery and DPI
+GenericName[pl]=Bateria i DPI myszy
+Comment=Battery and DPI of GravaStar mice in the notification area
+Comment[pl]=Bateria i DPI myszy GravaStar w obszarze powiadomień
+Exec=@EXEC@
+Icon=gravastar-settings
+Terminal=false
+Categories=Utility;HardwareSettings;
+Keywords=GravaStar;mouse;mysz;battery;bateria;DPI;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

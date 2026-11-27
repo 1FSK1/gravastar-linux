@@ -1,0 +1,75 @@
+name: Compatibility report / Raport zgodności
+description: Tell us whether GravaStar works on your system, whether it does or not / Napisz, czy działa u Ciebie
+title: "[report] distro / desktop / mouse"
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! Every report helps, **including "works fine"**. / Dzięki za testy! Pomaga każdy raport, także „działa bez problemu”.
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result / Wynik
+      options:
+        - Works fully / Działa w całości
+        - Works partly / Działa częściowo
+        - Does not work / Nie działa
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution and version / Dystrybucja i wersja
+      placeholder: Fedora 43 KDE, Ubuntu 24.04, Arch, openSUSE Tumbleweed ...
+    validations:
+      required: true
+  - type: input
+    id: desktop
+    attributes:
+      label: Desktop and session / Pulpit i sesja
+      placeholder: KDE Plasma 6 Wayland, GNOME X11, sway, XFCE ...
+  - type: dropdown
+    id: mouse
+    attributes:
+      label: Mouse / Mysz
+      options:
+        - GravaStar M1 / M1 Pro
+        - GravaStar M2
+        - GravaStar X PRO
+        - GravaStar X
+        - GravaStar X AIR
+        - Other / Inna
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Wersja
+      description: Output of `gravastar-battery --version` / wynik polecenia
+      placeholder: gravastar-battery 2.7.0 (api 2)
+    validations:
+      required: true
+  - type: checkboxes
+    id: worked
+    attributes:
+      label: What worked / Co zadziałało
+      options:
+        - label: installer (./install.sh) finished without errors / instalator bez błędów
+        - label: battery percentage / procent baterii
+        - label: DPI shown and changed / DPI odczyt i zmiana
+        - label: buttons / przyciski
+        - label: macros / makra
+        - label: lighting / podświetlenie
+        - label: performance settings / ustawienia wydajności
+        - label: tray icon / ikona w zasobniku
+        - label: Plasma widget / widżet Plasma
+        - label: status bar output (--waybar, --text) / paski stanu
+  - type: textarea
+    id: details
+    attributes:
+      label: Details / Szczegóły
+      description: |
+        If something failed, paste the output of these commands (and the installer's output) / Jeśli coś nie działa, wklej wynik poleceń:
+        `gravastar-battery --cached`, `systemctl --user status gravastar-battery-monitor.service`, `gravastar-settings --check`, and the tail of `~/.cache/gravastar-battery/settings.log`.
+      render: shell

@@ -1,0 +1,12 @@
+[Unit]
+Description=GravaStar HID DPI event, USB hotplug and battery monitor
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gravastar-battery --watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

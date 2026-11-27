@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install GravaStar
+Name[pl]=Zainstaluj GravaStar
+Comment=Installs the GravaStar monitor, settings app, tray icon and (on KDE Plasma 6) the widget
+Comment[pl]=Instaluje monitor GravaStar, aplikację ustawień, ikonę w zasobniku i (na KDE Plasma 6) widżet
+Exec=bash -c 'd="${1#file://}"; d="${d//%%20/ }"; exec "${d%%/*}/install.sh"' bash %k
+Icon=system-software-install
+Terminal=true
+Categories=System;
