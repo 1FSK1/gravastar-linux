@@ -258,10 +258,18 @@ Window {
 
         // Zapamiętuje aktualne wartości jako punkt powrotu na wypadek błędu zapisu.
         function snapshotLightConfirmed() {
+            // Runs after every cache read. v2.7.1: a new object only when a value really changed, so
+            // a quiet poll allocates nothing and wakes nothing that watches lightConfirmed.
             const snapshot = {}
-            for (let i = 0; i < root.lightKeys.length; ++i)
-                snapshot[root.lightKeys[i]] = root.lightValueString(root.lightKeys[i])
-            root.lightConfirmed = snapshot
+            let changed = false
+            for (let i = 0; i < root.lightKeys.length; ++i) {
+                const key = root.lightKeys[i]
+                snapshot[key] = root.lightValueString(key)
+                if (root.lightConfirmed[key] !== snapshot[key])
+                    changed = true
+            }
+            if (changed)
+                root.lightConfirmed = snapshot
         }
 
         function lightCacheAcceptable() {
@@ -709,15 +717,19 @@ Window {
         }
     }
 
-    // The language lives in ~/.config/gravastar-battery/ui.json (the daemon reads it too).
-    // Polled slowly so that a change made in the settings app reaches the widget.
     QtObject {
         id: languageSource
         // The app learns about language changes from backend.language instead.
+        property string pending: ""
+        function disconnectSource(source) { }
         function newData(sourceName, data) {
+            languageSource.disconnectSource(sourceName)
+            if (sourceName === languageSource.pending)
+                languageSource.pending = ""
             root.applyLanguage(String(data["stdout"] || ""))
         }
     }
+
 
     Rectangle {
         anchors.fill: parent
@@ -878,7 +890,7 @@ Window {
                         }
                         GsLabel {
                             Layout.fillWidth: true
-                            text: "GravaStar Device Monitor\n" + root.tr("Version") + " 2.7.0"
+                            text: "GravaStar Device Monitor\n" + root.tr("Version") + " 2.7.1"
                             color: Gs.muted
                             font.family: Gs.mono
                             font.pixelSize: 10

@@ -15,7 +15,7 @@ import signal
 import subprocess
 from pathlib import Path
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 MIN_API = 2                      # oldest daemon API this app understands
 CACHE_FILE = Path.home() / ".cache" / "gravastar-battery" / "state.txt"
 INSTANCE_LOCK = Path.home() / ".cache" / "gravastar-battery" / "settings.lock"

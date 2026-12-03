@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GravaStar — installer for any Linux desktop (v2.7.0).
+# GravaStar — installer for any Linux desktop (v2.7.1).
 #
 # Double-click it (or Zainstaluj-GravaStar.desktop): it opens a terminal window by itself, asks for
 # your password once and installs everything that fits your system:

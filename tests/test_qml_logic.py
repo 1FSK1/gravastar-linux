@@ -119,7 +119,7 @@ def test_new_pages_are_wired_into_the_settings_window():
     assert "ButtonsPage {" in MAIN and "MacrosPage {" in MAIN
     assert MAIN.count("host: root") == 2
     assert 'import "Logic.js" as Logic' in MAIN
-    assert 'root.tr("Version") + " 2.7.0"' in MAIN
+    assert 'root.tr("Version") + " 2.7.1"' in MAIN
     for forbidden in ("Przypisywanie funkcji wymaga rozpoznania komend zapisu",
                       "Obsługa protokołu makr w wersji linuksowej nie została jeszcze rozpracowana",
                       "enabled: false; Layout.fillWidth: true"):

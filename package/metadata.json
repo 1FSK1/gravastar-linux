@@ -10,10 +10,10 @@
     "Icon": "input-mouse",
     "Id": "org.gravastar.linux.battery",
     "Name": "GravaStar Mouse Battery",
-    "Version": "2.7.0",
+    "Version": "2.7.1",
     "License": "MIT"
   },
   "X-Plasma-API-Minimum-Version": "6.0",
   "KPackageStructure": "Plasma/Applet",
-  "Version": "2.7.0"
+  "Version": "2.7.1"
 }

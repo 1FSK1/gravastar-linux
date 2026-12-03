@@ -241,10 +241,18 @@ PlasmoidItem {
 
     // Zapamiętuje aktualne wartości jako punkt powrotu na wypadek błędu zapisu.
     function snapshotLightConfirmed() {
+        // Runs after every cache read. v2.7.1: a new object only when a value really changed, so
+        // a quiet poll allocates nothing and wakes nothing that watches lightConfirmed.
         const snapshot = {}
-        for (let i = 0; i < root.lightKeys.length; ++i)
-            snapshot[root.lightKeys[i]] = root.lightValueString(root.lightKeys[i])
-        root.lightConfirmed = snapshot
+        let changed = false
+        for (let i = 0; i < root.lightKeys.length; ++i) {
+            const key = root.lightKeys[i]
+            snapshot[key] = root.lightValueString(key)
+            if (root.lightConfirmed[key] !== snapshot[key])
+                changed = true
+        }
+        if (changed)
+            root.lightConfirmed = snapshot
     }
 
     function lightCacheAcceptable() {
@@ -628,6 +636,7 @@ PlasmoidItem {
                         mipmap: true
                         sourceSize.width: 240
                         sourceSize.height: 300
+                        asynchronous: true      // a large picture of your own must not stall the popup
                         opacity: root.connected ? 1.0 : 0.45
                         onStatusChanged: if (status === Image.Error) root.dropCustomMouse()
                     }
@@ -991,7 +1000,7 @@ PlasmoidItem {
                             }
                             GsLabel {
                                 Layout.fillWidth: true
-                                text: "GravaStar Device Monitor\n" + root.tr("Version") + " 2.7.0"
+                                text: "GravaStar Device Monitor\n" + root.tr("Version") + " 2.7.1"
                                 color: Gs.muted
                                 font.family: Gs.mono
                                 font.pixelSize: 10
@@ -1500,7 +1509,7 @@ PlasmoidItem {
         // v2.5.2: the file is printed with `cat` (a few ms) instead of starting the Python
         // client, and every read is a one-shot command (interval 0) started by the `cachePoll`
         // timer below, so the popup does not depend on how fast the `executable` engine may
-        // repeat a command by itself. The popup follows the mouse within ~0.15 s.
+        // repeat a command by itself. The popup follows the mouse within ~0.3 s (v2.7.1; it was 0.12 s polls before).
         // Each read gets its own command text (a trailing shell comment with a counter): a
         // source name that is still known to the engine would hand back its old output.
         interval: 0
@@ -1662,27 +1671,76 @@ PlasmoidItem {
         }
     }
 
+    Plasma5Support.DataSource {
+        id: languageSource
+        engine: "executable"
+        interval: 0
+        property int serial: 0
+        property string pending: ""          // the question in flight
+        property double startedAt: 0
+
+        function ask() {
+            const now = Date.now()
+            if (languageSource.pending !== "") {
+                if (now - languageSource.startedAt < 5000)
+                    return                   // the previous question is still being answered
+                languageSource.disconnectSource(languageSource.pending)   // its answer got lost
+            }
+            languageSource.serial = languageSource.serial + 1
+            languageSource.pending = "/usr/local/bin/gravastar-battery --language # " + languageSource.serial
+            languageSource.startedAt = now
+            languageSource.connectSource(languageSource.pending)
+        }
+
+        onNewData: (sourceName, data) => {
+            languageSource.disconnectSource(sourceName)
+            if (sourceName === languageSource.pending)
+                languageSource.pending = ""
+            root.applyLanguage(String(data["stdout"] || ""))
+        }
+    }
+
     // ---- cache poll (widget only: the settings app reads the file itself) ----
-    // Fast while the popup or the settings window is open, slow while only the panel icon is shown.
+    // v2.7.1: every read is a process that plasmashell starts on its own thread (the same one that
+    // draws the panel and the volume OSD), so the fewer the better. While only the panel icon is
+    // shown the battery is read every 5 s; while the popup (or the built-in settings window) is
+    // open every 0.3 s, so a DPI change still shows at once. The popup's opening and the gear
+    // trigger an immediate read, and the fast rate pauses while the settings app is starting
+    // (starting it is the heaviest thing that happens here).
+    readonly property bool watched: (root.expanded && !root.settingsLaunching) || settingsWindow.visible
+
     Timer {
         id: cachePoll
-        interval: (root.expanded || settingsWindow.visible) ? 120 : 1000
+        interval: root.watched ? 300 : 5000
         repeat: true
         running: true
         triggeredOnStart: true
         onTriggered: batterySource.poll()
     }
-    // ---- end cache poll ----
 
-    // The language lives in ~/.config/gravastar-battery/ui.json (the daemon reads it too).
-    // Polled slowly so that a change made in the settings app reaches the widget.
-    Plasma5Support.DataSource {
-        id: languageSource
-        engine: "executable"
-        connectedSources: ["/usr/local/bin/gravastar-battery --language"]
-        interval: 3000
-        onNewData: (sourceName, data) => {
-            root.applyLanguage(String(data["stdout"] || ""))
+    onExpandedChanged: {
+        if (root.expanded) {
+            batterySource.poll()
+            root.refreshLanguage()
         }
     }
+
+    // The language lives in ~/.config/gravastar-battery/ui.json (the daemon reads it too). Before
+    // v2.7.1 the whole Python daemon was started every 3 s to read it. Now it is asked once at the
+    // start, whenever the popup opens, and then only rarely (a change made in the settings app is
+    // picked up by the next opening of the popup at the latest).
+    function refreshLanguage() {
+        languageSource.ask()
+    }
+
+    Timer {
+        id: languageRefresh
+        interval: root.expanded ? 10000 : 60000
+        repeat: true
+        running: true
+        triggeredOnStart: true
+        onTriggered: root.refreshLanguage()
+    }
+    // ---- end cache poll ----
+
 }

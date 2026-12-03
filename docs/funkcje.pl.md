@@ -60,8 +60,8 @@ makra są puszczane automatycznie.
 
 ### Co NIE zostało zweryfikowane na prawdziwej myszy
 
-Wersja powstała z analizy programu producenta i testów na symulowanej pamięci myszy; autor nie miał
-dostępu do sprzętu. Szczególnie dotyczy to: kodów skrótów i makr (`PROTOCOL_NOTES.md`), znaczenia DPI + / −
+Stan z wydania 1.12.0 (od tamtej pory M1 Pro potwierdzono sprzętowo w wielu miejscach; aktualne zestawienie jest w tabelach w
+[`README.md`](../README.md)). Wersja powstała z analizy programu producenta i testów na symulowanej pamięci myszy. Szczególnie dotyczy to: kodów skrótów i makr (`PROTOCOL_NOTES.md`), znaczenia DPI + / −
 (typ 2, p1 = 2/3), semantyki powtórzeń makra (p2), opóźnień w makrze (czy liczone przed czy po zdarzeniu),
 zakresu Debounce, opisów LOD w milimetrach oraz odstępów między blokami zapisu (20 ms). Niezgodny zapis
 zakończy się komunikatem błędu (odczyt kontrolny), a ustawienia przycisków można przywrócić.
@@ -70,6 +70,11 @@ Nieobsługiwane: edycja poziomów DPI, blokada DPI, zdarzenie „Move XY” w ma
 
 Od 2.7.0 widżet i aplikacja mogą pokazać zdjęcie własnej myszy zamiast rysunku: pliki w `~/.config/gravastar-battery/pictures/` (`mouse*.png`, `buttons*.png`,
 `points.json`), opis w [`README.md`](../README.md). To tylko wygląd; nie zmienia niczego w myszy ani w protokole.
+
+## Obciążenie pulpitu przez widżet
+
+Widżet działa w procesie `plasmashell` i każdy jego odczyt to osobny proces. Od 2.7.1: bateria jest czytana z pliku cache co 5 s (ikona w panelu) albo co 0,3 s (otwarte okienko),
+język tylko przy starcie, przy otwarciu okienka i raz na minutę. Szczegóły i liczby: [`historia-zmian.pl.md`](historia-zmian.pl.md).
 
 ## Ograniczenia
 

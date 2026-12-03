@@ -34,12 +34,30 @@ body:
     attributes:
       label: Mouse / Mysz
       options:
-        - GravaStar M1 / M1 Pro
-        - GravaStar M2
-        - GravaStar X PRO
-        - GravaStar X
-        - GravaStar X AIR
+        - GravaStar Mercury M1 Pro (M1, MID 01)
+        - GravaStar Mercury M2 (M2, MID 02)
+        - GravaStar Mercury X PRO (X PRO, MID 03)
+        - GravaStar Mercury X (X, MID 04)
+        - GravaStar X AIR (X AIR, MID 05)
         - Other / Inna
+    validations:
+      required: true
+  - type: input
+    id: receiver
+    attributes:
+      label: USB ID of the receiver or cable / Identyfikator USB
+      description: Output of `lsusb | grep 3554` / wynik polecenia
+      placeholder: "Bus 001 Device 004: ID 3554:f548 ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection / Połączenie
+      options:
+        - 2.4 GHz receiver / odbiornik 2,4 GHz
+        - USB-C cable / kabel USB-C
+        - Bluetooth
     validations:
       required: true
   - type: input
@@ -47,7 +65,7 @@ body:
     attributes:
       label: Version / Wersja
       description: Output of `gravastar-battery --version` / wynik polecenia
-      placeholder: gravastar-battery 2.7.0 (api 2)
+      placeholder: gravastar-battery 2.7.1 (api 2)
     validations:
       required: true
   - type: checkboxes

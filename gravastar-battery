@@ -16,6 +16,8 @@ v2.0 front-end API (stable, versioned by API_VERSION): `--api` (protocol descrip
 `--version`, `--json` (cache as named fields), and over the control socket `get api`,
 `get state`, `get buttons`, `set KEY VALUE`.
 
+v2.7.1 changes nothing here; the Plasma widget got lighter (see docs/historia-zmian.pl.md).
+
 v2.7.0 adds `--pictures [MID]`: the own pictures of the mouse the user put into
 ~/.config/gravastar-battery/pictures/ (see the comment above `custom_pictures`).
 
@@ -38,7 +40,7 @@ import tempfile
 import socket
 from pathlib import Path
 
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 # Version of the local control protocol (socket + JSON). Clients such as the standalone
 # settings app, the Plasma widget or status-bar scripts compare it before using the
 # daemon: a bump means an incompatible change, additive changes keep the number.

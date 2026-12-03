@@ -1,17 +1,56 @@
-# GravaStar for Linux — v2.7.0
+# GravaStar for Linux — v2.7.1
 
-Unofficial Linux support for GravaStar wireless mice (M1, M2, X PRO, X, X AIR): battery, DPI, polling rate, buttons, macros, lighting
-and performance settings. Not affiliated with GravaStar; the name belongs to its owner.
+Unofficial Linux support for **GravaStar Mercury wireless gaming mice**: Mercury M1 Pro, Mercury M2, Mercury X PRO, Mercury X and
+X AIR (called M1, M2, X PRO, X and X AIR in the vendor software). It shows the battery level and DPI and sets DPI, polling rate, sensor
+options, button assignments, macros and RGB lighting, which GravaStar offers only in its Windows program. Comes with a KDE Plasma 6 widget,
+a settings window, a tray icon and status-bar output. Not affiliated with GravaStar; the name belongs to its owner.
 
 **English** below, **po polsku** [niżej](#po-polsku).
 
-> **Status.** Developed and tested on one machine: Fedora with KDE Plasma 6 and a GravaStar M1 Pro (receiver `3554:f548`).
-> Other distributions, the other four models (their protocol tables come from the vendor software) and the tray icon on other
-> desktops are **untested**; please tell us what you find (see [Reporting](#reporting)). The installer's package names for Debian/Ubuntu,
-> Arch and openSUSE come from those distributions' documentation and were checked only against stand-in commands in
-> `tests/test_installer.py`.
+> **Status in one line.** Tested on one setup: Fedora with KDE Plasma 6 and a GravaStar Mercury M1 Pro on its 2.4 GHz receiver
+> (`3554:f548`). Everything else is implemented from the vendor software but **not tested yet**; the tables below say exactly what.
+> A report of any result, good or bad, helps ([how to report](#reporting)).
 
 ## English
+
+### Supported mice and what was tested
+
+| Mouse (shop name) | Name in the software | MID | Sensor | Status |
+|---|---|---|---|---|
+| GravaStar Mercury M1 Pro | M1 | 01 | 3395 | **Tested** on the author's mouse |
+| GravaStar Mercury M2 | M2 | 02 | 3395 | Not tested; same sensor and code path as the M1 Pro, expected to work |
+| GravaStar Mercury X PRO (8K) | X PRO | 03 | 3950 | Not tested; taken from the vendor software |
+| GravaStar Mercury X | X | 04 | 3950 | Not tested; taken from the vendor software |
+| GravaStar X AIR | X AIR | 05 | 3950 | Not tested; taken from the vendor software |
+
+MID is the model number the mouse reports about itself. The shop names were matched to the names in the software by hand; if one is
+wrong, please say so. The 3950 sensor adds a 0.7 mm lift-off option. A GravaStar mouse that is not in this list is not supported yet.
+
+| Connection | Status |
+|---|---|
+| 2.4 GHz USB receiver `3554:f548` | **Tested** |
+| Other IDs from the vendor configuration: `3554:f549`, `3554:f54b`, `3554:f575`, `3554:f576`, `3554:f577` (USB cable, other receiver variants) | Allowed by the udev rule, not tested |
+| Bluetooth | Not supported: the program talks to the USB receiver |
+
+What works on the tested M1 Pro:
+
+| Feature | Status |
+|---|---|
+| Battery percentage and charging state | **Tested**: the readings were measured on the mouse |
+| DPI read-out | **Tested** |
+| Performance settings (polling rate, sensor mode, lift-off distance, Motion Sync, Peak Performance, Debounce ...) | Works on the M1 Pro; every change is read back from the mouse and shown as confirmed only if the mouse agrees. The range of Debounce values is unconfirmed |
+| Buttons | Reading and the order of the six buttons are confirmed; every write is read back, after an automatic backup. The DPI + / − button functions are unconfirmed |
+| Macros | Implemented from the vendor protocol; the meaning of the repeat count and of the delays is unconfirmed |
+| Lighting | Implemented from the vendor protocol; the effect on the LEDs is not independently confirmed |
+
+And on the software side:
+
+| Software | Status |
+|---|---|
+| Fedora with KDE Plasma 6: installer, monitor service, widget, settings window | **Tested** |
+| Other distributions (Debian/Ubuntu, Arch, openSUSE ...) | Untested: the installer's package names come from those distributions' documentation and were checked only against stand-in commands |
+| Tray icon on other desktops, status-bar output (`--waybar`, `--text`) | Untested |
+| Automated tests (run on GitHub on every push) | Pass. They cover the protocol with a simulated mouse memory, the installer with stand-in commands and the QML logic, but no real mouse and no real Qt window |
 
 ### What is in the box
 
@@ -74,6 +113,15 @@ kquitapp6 plasmashell; rm -rf ~/.cache/plasmashell/qmlcache; kstart plasmashell
   `gravastar-battery --battery-log`, `gravastar-battery --pictures 01` (which own pictures were found) and the app log
   `~/.cache/gravastar-battery/settings.log`.
 
+### Light on the desktop
+
+The widget lives inside `plasmashell` (the process that also draws the panel and the volume OSD), and every read it makes is a small process,
+so it keeps them few. Since v2.7.1 it reads the battery from the cache file (a one-line `cat`, no USB) every 5 s while only the panel icon is
+shown and every 0.3 s while the popup is open, asks for the interface language only at the start, when the popup opens and about once a minute,
+and decodes pictures of your own off the GUI thread. Up to v2.7.0 it started a Python process every 3 s and a `cat` every second (8 times a
+second with the popup open); on some setups that made the volume wheel on the panel stutter and the popup open unevenly. This is based on
+counting processes, not on profiling a real Plasma: if something still feels slow, [report it](#reporting) with the `plasmashell` CPU use.
+
 ### Your own mouse picture
 
 The widget popup and the Buttons page show a drawing of a generic mouse. To see a picture of your own mouse instead, put files into
@@ -105,7 +153,8 @@ has not been tested yet. Details on what is and is not verified: [`docs/funkcje.
 
 ### Reporting
 
-Open a *Compatibility report* issue: distribution, desktop, mouse model, `gravastar-battery --version` and what worked.
+Open a *Compatibility report* issue: distribution, desktop, mouse model, the receiver ID (`lsusb | grep 3554`), `gravastar-battery --version`
+and what worked.
 "It works" is as useful as "it does not". If something fails, add the output of the diagnostic commands above.
 
 ### Development
@@ -123,11 +172,49 @@ Author: 1FSK1. License: MIT.
 
 ## Po polsku
 
-Nieoficjalna obsługa bezprzewodowych myszy GravaStar (M1, M2, X PRO, X, X AIR) w Linuksie: bateria, DPI, częstotliwość raportowania,
-przyciski, makra, podświetlenie i ustawienia wydajności. Projekt nie jest powiązany z GravaStar.
+Nieoficjalna obsługa bezprzewodowych myszy **GravaStar Mercury** w Linuksie: Mercury M1 Pro, Mercury M2, Mercury X PRO, Mercury X i X AIR
+(w programie producenta nazywają się M1, M2, X PRO, X i X AIR). Pokazuje baterię i DPI oraz ustawia DPI, częstotliwość raportowania, opcje
+sensora, przypisania przycisków, makra i podświetlenie RGB, czyli to, co producent daje tylko w programie na Windows. Jest w zestawie widżet
+KDE Plasma 6, okno ustawień, ikona w zasobniku i wyjście dla pasków stanu. Projekt nie jest powiązany z GravaStar.
 
-**Stan testów.** Sprawdzone na jednym komputerze: Fedora z KDE Plasma 6 i mysz GravaStar M1 Pro. Pozostałe dystrybucje, cztery inne
-modele i ikona w zasobniku na innych pulpitach są **nieprzetestowane**; będziemy wdzięczni za zgłoszenia.
+### Obsługiwane myszy i co przetestowano
+
+| Mysz (nazwa w sklepie) | Nazwa w programie | MID | Sensor | Stan |
+|---|---|---|---|---|
+| GravaStar Mercury M1 Pro | M1 | 01 | 3395 | **Przetestowana** na myszy autora |
+| GravaStar Mercury M2 | M2 | 02 | 3395 | Nieprzetestowana; ten sam sensor i ta sama ścieżka kodu co M1 Pro, powinna działać |
+| GravaStar Mercury X PRO (8K) | X PRO | 03 | 3950 | Nieprzetestowana; dane z programu producenta |
+| GravaStar Mercury X | X | 04 | 3950 | Nieprzetestowana; dane z programu producenta |
+| GravaStar X AIR | X AIR | 05 | 3950 | Nieprzetestowana; dane z programu producenta |
+
+MID to numer modelu, który mysz sama zgłasza. Nazwy ze sklepu dopasowano do nazw w programie ręcznie; jeśli któraś jest błędna, napisz o tym.
+Sensor 3950 ma dodatkową opcję wysokości odrywania 0,7 mm. Myszy GravaStar spoza tej listy nie są jeszcze obsługiwane.
+
+| Połączenie | Stan |
+|---|---|
+| Odbiornik USB 2,4 GHz `3554:f548` | **Przetestowane** |
+| Pozostałe identyfikatory z konfiguracji producenta: `3554:f549`, `3554:f54b`, `3554:f575`, `3554:f576`, `3554:f577` (kabel USB, inne odbiorniki) | Dopuszczone w regule udev, nieprzetestowane |
+| Bluetooth | Nieobsługiwane: program rozmawia z odbiornikiem USB |
+
+Co działa na przetestowanej M1 Pro:
+
+| Funkcja | Stan |
+|---|---|
+| Procent baterii i stan ładowania | **Przetestowane**: odczyty zmierzono na myszy |
+| Odczyt DPI | **Przetestowane** |
+| Ustawienia wydajności (częstotliwość raportowania, tryb sensora, wysokość odrywania, Motion Sync, Peak Performance, Debounce ...) | Działa na M1 Pro; każda zmiana jest odczytywana z myszy i pokazana jako potwierdzona tylko wtedy, gdy mysz się zgadza. Zakres wartości Debounce jest niepotwierdzony |
+| Przyciski | Odczyt i kolejność sześciu przycisków potwierdzone; każdy zapis jest odczytywany z powrotem, po automatycznej kopii zapasowej. Funkcje przycisków DPI + / − są niepotwierdzone |
+| Makra | Zrobione według protokołu producenta; znaczenie liczby powtórzeń i opóźnień jest niepotwierdzone |
+| Podświetlenie | Zrobione według protokołu producenta; wpływ na diody nie jest niezależnie potwierdzony |
+
+A po stronie oprogramowania:
+
+| Oprogramowanie | Stan |
+|---|---|
+| Fedora z KDE Plasma 6: instalator, usługa monitora, widżet, okno ustawień | **Przetestowane** |
+| Inne dystrybucje (Debian/Ubuntu, Arch, openSUSE ...) | Nieprzetestowane: nazwy pakietów w instalatorze pochodzą z dokumentacji tych dystrybucji i sprawdzono je tylko na zastępczych poleceniach |
+| Ikona w zasobniku na innych pulpitach, wyjście dla pasków stanu (`--waybar`, `--text`) | Nieprzetestowane |
+| Testy automatyczne (uruchamiane na GitHubie przy każdym wysłaniu zmian) | Przechodzą. Sprawdzają protokół na symulowanej pamięci myszy, instalator na zastępczych poleceniach i logikę QML, ale bez prawdziwej myszy i bez prawdziwego okna Qt |
 
 ### Instalacja
 
@@ -149,7 +236,16 @@ kquitapp6 plasmashell; rm -rf ~/.cache/plasmashell/qmlcache; kstart plasmashell
 - Paski stanu (waybar, polybar, i3blocks): `gravastar-battery --waybar`, `--text`, `--json`.
 - Diagnostyka: `gravastar-battery --cached`, `gravastar-settings --check`, `systemctl --user status gravastar-battery-monitor.service`,
   `journalctl --user -u gravastar-battery-monitor -f`, `gravastar-battery --battery-log`.
-- Zgłoszenia: formularz *Compatibility report* (dystrybucja, pulpit, model myszy, wersja, co działa).
+- Zgłoszenia: formularz *Compatibility report* (dystrybucja, pulpit, model myszy, wynik `lsusb | grep 3554`, wersja, co działa).
+
+### Lekki dla pulpitu
+
+Widżet działa w procesie `plasmashell` (to on rysuje też panel i okienko głośności), a każdy jego odczyt to mały proces, więc widżet stara się ich uruchamiać
+jak najmniej. Od v2.7.1 czyta baterię z pliku cache (jednowierszowe `cat`, bez USB) co 5 s, gdy widać samą ikonę w panelu, i co 0,3 s przy otwartym okienku;
+o język interfejsu pyta tylko przy starcie, przy otwarciu okienka i mniej więcej raz na minutę, a zdjęcia z własnego folderu dekoduje poza głównym wątkiem.
+Do v2.7.0 uruchamiał co 3 s proces Pythona i co sekundę `cat` (8 razy na sekundę przy otwartym okienku); na części komputerów powodowało to szarpanie
+przy przewijaniu głośności kółkiem na panelu i nierówne otwieranie okienka. To wynik liczenia procesów, nie profilowania na prawdziwej Plasmie:
+jeśli coś nadal wolno działa, proszę [zgłosić](#reporting) razem z użyciem procesora przez `plasmashell`.
 
 ### Własny obrazek myszy
 

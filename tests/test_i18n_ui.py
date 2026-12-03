@@ -175,7 +175,9 @@ def test_language_selector_is_in_the_window_header():
 
 def test_widget_follows_the_language_file_through_the_daemon():
     block = MAIN[MAIN.index("id: languageSource"):]
-    assert 'connectedSources: ["/usr/local/bin/gravastar-battery --language"]' in block
+    # v2.7.1: asked on demand (start, popup opening, a slow timer), never by an interval of its own
+    assert '"/usr/local/bin/gravastar-battery --language # "' in block
+    assert "connectedSources" not in block and "interval: 0" in block
     assert "root.applyLanguage(" in block
     assert '"--set-language "' in MAIN
 

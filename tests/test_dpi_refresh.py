@@ -357,10 +357,13 @@ def test_widget_reads_the_cache_with_a_one_shot_cat_not_the_python_client():
 
 def test_widget_polls_fast_only_while_somebody_is_looking():
     main = (UI / "main.qml").read_text(encoding="utf-8")
-    block = main[main.index("id: cachePoll"):main.index("// ---- end cache poll ----")]
-    assert "(root.expanded || settingsWindow.visible) ? 120 : 1000" in block
-    assert "repeat: true" in block and "triggeredOnStart: true" in block and "running: true" in block
-    assert "onTriggered: batterySource.poll()" in block
+    block = main[main.index("// ---- cache poll"):main.index("// ---- end cache poll ----")]
+    # v2.7.1: 0.3 s while the popup (or the built-in window) is open, 5 s while only the icon is shown
+    assert "(root.expanded && !root.settingsLaunching) || settingsWindow.visible" in block
+    timer = block[block.index("id: cachePoll"):]
+    assert "interval: root.watched ? 300 : 5000" in timer
+    assert "repeat: true" in timer and "triggeredOnStart: true" in timer and "running: true" in timer
+    assert "onTriggered: batterySource.poll()" in timer
 
 
 def test_the_app_has_no_widget_only_poller_and_reads_the_file_every_tenth_of_a_second():

@@ -3,6 +3,20 @@
 Short notes in English. Detailed notes in Polish, with the technical background of each change, are in
 [`docs/historia-zmian.pl.md`](docs/historia-zmian.pl.md).
 
+## 2.7.1
+
+- Lighter widget. With the widget installed, scrolling the volume with the mouse wheel on the panel lagged, and opening the popup and the
+  settings was not smooth: every read the widget makes is a process started by `plasmashell`, which also draws the panel and the volume
+  OSD, and there were too many of them. The language was read by starting the whole Python daemon every 3 s; now it is asked at the start,
+  when the popup opens and about once a minute. The battery file is read every 5 s while only the panel icon is shown (was 1 s) and
+  every 0.3 s while the popup is open (was 0.12 s), which cuts the processes started by the widget from about 80 to 13 a minute with the
+  icon alone, and from about 520 to 206 with the popup open. Opening the popup reads at once, and the fast rate pauses while the
+  settings app is starting. Not profiled on a real Plasma: the change follows from counting processes, please report if it still stutters.
+- Pictures of your own are decoded off the GUI thread and no larger than the picture box needs, so a full-size photo cannot stall the popup.
+- The settings snapshot is rebuilt only when a value changed, not after every read.
+- README: the supported mice with their shop names and model numbers, and exactly what was tested (mouse, connection, features,
+  distributions) and what was not. The compatibility form asks for the receiver ID and the connection too.
+
 ## 2.7.0
 
 - Own pictures: put a photo of your mouse into `~/.config/gravastar-battery/pictures/` and the widget popup and the Buttons page

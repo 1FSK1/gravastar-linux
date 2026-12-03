@@ -93,6 +93,8 @@ STAND_INS = {
     "languageSource": """    QtObject {
         id: languageSource
         // The app learns about language changes from backend.language instead.
+        property string pending: ""
+        function disconnectSource(source) { }
         function newData(sourceName, data) {""",
     "deviceSource": """    QtObject {
         id: deviceSource

@@ -49,6 +49,11 @@ GsFrame {
         height: Photos.HEIGHT * shot.photoScale
         source: shot.source === "" ? "" : Qt.resolvedUrl(shot.source)
         fillMode: Image.PreserveAspectFit
+        // v2.7.1: a picture of your own can be a full-size photo: decode it off the GUI thread and
+        // no larger than the picture box needs (twice its size keeps it sharp on a HiDPI screen).
+        asynchronous: true
+        sourceSize.width: Photos.WIDTH * 2
+        sourceSize.height: Photos.HEIGHT * 2
         smooth: true
         mipmap: true
         onStatusChanged: if (status === Image.Error) shot.pictureFailed()

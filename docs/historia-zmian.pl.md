@@ -3,6 +3,41 @@
 Krótka lista zmian po angielsku jest w [`CHANGELOG.md`](../CHANGELOG.md). Tu są pełne opisy, w tym tło techniczne decyzji.
 Opisy sprzed 2.6.3 wspominają „zdjęcia” myszy: do 2.6.2 były to zdjęcia producenta, od 2.6.3 własne ilustracje.
 
+## Co nowego w 2.7.1 — lżejszy widżet (koniec szarpania przy głośności i otwieraniu okienka)
+
+**Objaw.** Przy zainstalowanym widżecie przewijanie głośności kółkiem myszy na panelu szarpało, a otwieranie okienka widżetu i klikanie w ustawienia
+nie było płynne. Po usunięciu widżetu głośność działała normalnie, więc przyczyna leżała w widżecie.
+
+**Przyczyna.** Widżet nie może czytać plików sam (QML nie ma do tego dozwolonego API), więc każdy odczyt to proces uruchamiany przez `plasmashell`,
+czyli przez ten sam program, który rysuje panel i okienko głośności (OSD). Takich procesów było za dużo:
+
+- język interfejsu czytało źródło z `interval: 3000`, które co 3 s uruchamiało cały program `gravastar-battery --language` (Python, ok. 90 ms czasu na wywołanie; pomiar: pięć wywołań w środowisku testowym); samo ustawienie języka zmienia się rzadko;
+- plik `state.txt` był czytany co 1 s (przy otwartym okienku co 0,12 s, czyli ponad 8 razy na sekundę).
+
+Razem to ok. 80 procesów na minutę przy samej ikonie w panelu i ok. 520 na minutę przy otwartym okienku.
+
+**Co zmieniono.**
+
+- Język: źródło jest jednorazowe (`interval: 0`) i pytane tylko przy starcie widżetu, przy każdym otwarciu okienka oraz zegarem: co 60 s przy zamkniętym
+  okienku, co 10 s przy otwartym. Zmiana języka w aplikacji ustawień dociera więc do widżetu najpóźniej przy następnym otwarciu okienka. Odpowiedź, która jeszcze
+  nie przyszła, nie jest pytana drugi raz (5 s), a zgubiona nie blokuje dalszych pytań.
+- Odczyt baterii: co 5 s, gdy widać samą ikonę (było 1 s), i co 0,3 s przy otwartym okienku albo oknie ustawień wbudowanym w widżet (było 0,12 s). Otwarcie okienka
+  odczytuje plik od razu, więc nic się nie opóźnia. Gdy uruchamia się aplikacja ustawień (kliknięcie w zębatkę; start Qt to najcięższa rzecz, jaka się wtedy dzieje),
+  szybki odczyt jest wstrzymany. Demon i tak dopytuje DPI co 0,25 s po zdarzeniu, więc 0,3 s nie opóźnia pokazywania zmiany DPI w sposób widoczny.
+- Po zmianie: przy samej ikonie ok. 13 procesów na minutę (12 × `cat` i 1 × Python), przy otwartym okienku ok. 206 (200 × `cat` i 6 × Python).
+- Zdjęcia z własnego folderu (okienko widżetu i strona Przyciski) są dekodowane w osobnym wątku (`asynchronous: true`), a zdjęcie na stronie Przyciski nie większe niż
+  dwukrotność pola 432 × 356 (`sourceSize`); wcześniej zdjęcie z aparatu byłoby dekodowane w całości w głównym wątku.
+- `snapshotLightConfirmed()` (po każdym odczycie) tworzy nowy obiekt tylko wtedy, gdy któraś wartość się zmieniła.
+
+**Czego nie zmieniono.** Ramki `GsFrame` mają wygładzaną warstwę (`layer.samples: 4`); rysowane są tylko przy otwartym okienku lub oknie ustawień, więc nie mają wpływu
+na głośność przy zamkniętym okienku. Jeśli samo otwieranie okienka nadal będzie szarpać, to kolejny kandydat do sprawdzenia.
+
+**Uwaga o sprawdzeniu.** To jest wynik analizy kodu i liczenia procesów, nie profilowania na prawdziwej Plasmie. Testy (`tests/test_widget_load.py`) pilnują tego, żeby żadne źródło
+nie powtarzało polecenia samo, żeby odczyt przy otwartym okienku nie był częstszy niż co 250 ms, a przy samej ikonie niż co 3 s, i żeby język nie wracał do odpytywania co kilka sekund.
+Potwierdzenie na prawdziwym komputerze (czy kółko głośności już się nie zacina) czeka na zgłoszenie.
+
+**Dokumentacja** (wcześniej „Unreleased”): w README nazwy obsługiwanych myszy tak, jak są w sklepie, i co dokładnie przetestowano, a czego nie; formularz zgłoszeń pyta o ID odbiornika i rodzaj połączenia.
+
 ## Co nowego w 2.7.0 — własne zdjęcie myszy i ładniejsze rysunki
 
 **Własne zdjęcie.** Widżet i aplikacja ustawień potrafią pokazać zdjęcie myszy, które użytkownik położył w

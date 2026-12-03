@@ -310,8 +310,8 @@ skrypty) rozmawiają z nim przez lokalne pliki. `API_VERSION` (obecnie 2) rośni
   zdarzeniu `DpiRefresher` planuje `DPI_RECHECKS = 2` odczyty co `DPI_RECHECK_SECONDS = 0.25`, a bez zdarzeń odczyt kontrolny co `DPI_POLL_SECONDS = 10`.
   Zdarzenie wpadające w okno debounce (0,05 s) nie dostaje własnego odczytu, ale też planuje dopytania.
 - Plik `state.txt` jest zapisywany przez `os.replace` z pliku tymczasowego, bez `fsync`; pusty plik po awarii czytany jest jako „brak cache”.
-- Widżet: `batterySource` to źródło jednorazowe (`interval: 0`) uruchamiane przez `cachePoll` (120 ms przy otwartym popupie lub oknie ustawień,
-  1000 ms inaczej); polecenie `cat "$HOME/.cache/gravastar-battery/state.txt"` dostaje końcówkę `# <licznik>`, żeby nazwa źródła była za każdym razem inna.
+- Widżet: `batterySource` to źródło jednorazowe (`interval: 0`) uruchamiane przez `cachePoll` (do 2.7.0: 120 ms przy otwartym popupie lub oknie ustawień,
+  1000 ms inaczej; od 2.7.1: 300 ms i 5000 ms, zob. v2.7.1 niżej); polecenie `cat "$HOME/.cache/gravastar-battery/state.txt"` dostaje końcówkę `# <licznik>`, żeby nazwa źródła była za każdym razem inna.
   Utracona odpowiedź (2 s) nie zatrzymuje odpytywania. Aplikacja ustawień dostaje te same linie z `Bridge._poll_cache` (100 ms).
 
 ## v2.5.1 — algorytm baterii z programu producenta (bez zmian w protokole)
@@ -381,3 +381,11 @@ Nowe polecenie demona `--pictures [MID]` (tylko odczyt plików; API pozostaje 2,
 Left, Right, Middle, Back, Forward, DPI. Pliki: `~/.config/gravastar-battery/pictures/{mouse,buttons}[-MID].{png,jpg,jpeg,webp}` i `points.json`
 (`{"default": ..., "01": ...}`). Zasady wyboru i sprawdzania są opisane nad `custom_pictures` w `gravastar-battery`; widżet i aplikacja
 (`Logic.parsePictures`, `Photos.fit`, `MouseShot.qml`) tylko je wykonują. Polecenie jest na liście dozwolonych poleceń aplikacji ustawień.
+
+## v2.7.1 — lżejszy widżet (bez zmian w demonie i protokole)
+
+Zmiany tylko w widżecie (`main.qml`, `MouseShot.qml`; aplikacja ustawień dostaje je przez `tools/build_app_qml.py`). `cachePoll` odczytuje `state.txt` co 5000 ms przy
+samej ikonie i co 300 ms przy otwartym okienku lub oknie wbudowanym (`root.watched`; wstrzymane na czas uruchamiania aplikacji ustawień, `settingsLaunching`);
+`onExpandedChanged` odczytuje od razu. `languageSource` jest jednorazowe (`interval: 0`, polecenie z końcówką `# <licznik>` jak w `batterySource`); pytają je
+`languageRefresh` (60 s, 10 s przy otwartym okienku, `triggeredOnStart` = pierwszy odczyt) i otwarcie okienka. Polecenia `--language` i `--set-language` bez zmian.
+Wcześniejsze wartości (120 ms / 1000 ms i język co 3000 ms) opisuje sekcja v2.5.2 powyżej.
